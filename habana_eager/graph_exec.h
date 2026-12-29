@@ -60,7 +60,8 @@ class GraphExec {
       GraphExec* gexec,
       torch::jit::Stack&& inputs,
       std::vector<at::Tensor>&& outputs,
-      InputSymbolMap&& in_symbol_value_map);
+      InputSymbolMap&& in_symbol_value_map,
+      c10::hpu::HPUStream stream);
 
   void ResetSeed();
 
@@ -77,6 +78,7 @@ class GraphExec {
   torch::jit::Stack LaunchDynamicRecipe(torch::jit::Stack& inputs);
   torch::jit::Stack LaunchRecipe(
       torch::jit::Stack stack,
+      c10::hpu::HPUStream stream,
       std::optional<std::vector<at::Tensor>> maybe_outputs = {},
       InputSymbolMap in_symbol_value_map = {});
   void PopulateSymbolValueMap(

@@ -167,6 +167,24 @@ def meta_fp8_gemm_bwd(
     return A.new_empty(A.shape), B.new_empty(B.shape), gradIn.new_empty(gradIn.shape), gradIn.new_empty(gradIn.shape)
 
 
+def _symbolic_matmul_out_shape(A, trans_A, B, trans_B):
+    rank_a, rank_b = A.dim(), B.dim()
+    torch._check(rank_a >= 1 and rank_b >= 1, lambda: f"matmul inputs must be at least 1D, got {rank_a}D and {rank_b}D")
+    k_a = A.shape[0] if rank_a == 1 else (A.shape[-2] if trans_A else A.shape[-1])
+    k_b = B.shape[0] if rank_b == 1 else (B.shape[-1] if trans_B else B.shape[-2])
+    torch._check(
+        k_a == k_b,
+        lambda: f"Common dimension sizes of matmul inputs should be the same. Got {k_a} and {k_b}",
+    )
+    batch = torch.broadcast_shapes(A.shape[:-2], B.shape[:-2]) if max(rank_a, rank_b) > 2 else ()
+    out = list(batch)
+    if rank_a > 1:
+        out.append(A.shape[-1] if trans_A else A.shape[-2])
+    if rank_b > 1:
+        out.append(B.shape[-2] if trans_B else B.shape[-1])
+    return out
+
+
 def meta_fp8_gemm_v2_common(
     A,
     trans_A,
@@ -174,7 +192,10 @@ def meta_fp8_gemm_v2_common(
     trans_B,
     out_dtype,
 ):
-    out_shape = _hpu_C.custom_op_calc_out_shape_params_int("fp8_gemm", [A, B], [trans_A, trans_B])[0]
+    if A.dim() >= 1 and B.dim() >= 1 and any(isinstance(d, torch.SymInt) for d in (*A.shape, *B.shape)):
+        out_shape = _symbolic_matmul_out_shape(A, trans_A, B, trans_B)
+    else:
+        out_shape = _hpu_C.custom_op_calc_out_shape_params_int("fp8_gemm", [A, B], [trans_A, trans_B])[0]
     out = A.new_empty(out_shape, dtype=out_dtype)
     return out
 
@@ -184,7 +205,10 @@ def meta_matmul(
     A,
     B,
 ):
-    out_shape = _hpu_C.custom_op_calc_out_shape_params_int("fp8_gemm", [A, B], [False, False])[0]
+    if A.dim() >= 1 and B.dim() >= 1 and any(isinstance(d, torch.SymInt) for d in (*A.shape, *B.shape)):
+        out_shape = _symbolic_matmul_out_shape(A, False, B, False)
+    else:
+        out_shape = _hpu_C.custom_op_calc_out_shape_params_int("fp8_gemm", [A, B], [False, False])[0]
     out = A.new_empty(out_shape)
     return out
 

@@ -14,6 +14,7 @@
  */
 
 #include "generated/backend/where.h"
+#include <algorithm>
 #include "habana_helpers/dtype_helpers.h"
 
 namespace habana {
@@ -43,19 +44,20 @@ SharedMetaDataVector WhereSharedMeta(
   auto self = stack_tensor(stack, 1);
   auto other = stack_tensor(stack, 2);
 
-  SharedMetaDataVector meta;
-  meta.reserve(1);
-  auto& whereMeta = meta.emplace_back("where_fwd");
-  whereMeta.inputs_data.emplace_back(cond.dim(), cond.scalar_type());
-  whereMeta.inputs_data.emplace_back(self.dim(), self.scalar_type());
-  whereMeta.inputs_data.emplace_back(other.dim(), other.scalar_type());
-
   auto result_type = habana_helpers::DTypeHelper::get_compute_dtype(
       {self, other},
       std::nullopt,
       habana_helpers::DTypeHelper::DtypePromoteVariant::kPromoteToCommon,
       false);
-  whereMeta.outputs_data.emplace_back(self.dim(), result_type);
+
+  SharedMetaDataVector meta;
+  meta.reserve(1);
+  auto& whereMeta = meta.emplace_back("where_fwd");
+  whereMeta.inputs_data.emplace_back(cond.dim(), cond.scalar_type());
+  whereMeta.inputs_data.emplace_back(self.dim(), result_type);
+  whereMeta.inputs_data.emplace_back(other.dim(), result_type);
+  auto out_rank = std::max({cond.dim(), self.dim(), other.dim()});
+  whereMeta.outputs_data.emplace_back(out_rank, result_type);
 
   return meta;
 }
@@ -79,14 +81,15 @@ void WhereBackend::AddNode(
       habana_helpers::getInternalDtype(dtype_helper.get_result_dtype());
 
   std::vector<synapse_helpers::tensor> cast;
+  cast.reserve(2);
   std::vector<synTensor> inputs = {syn_in(0), syn_in(1), syn_in(2)};
 
   if (habana_helpers::getInternalDtype(self.scalar_type()) != result_type) {
     cast.emplace_back(BuildCast(
         this, graph, syn_in(1), self.sizes(), self.scalar_type(), result_type));
-    inputs[1] = cast[0].get();
-  } else if (
-      habana_helpers::getInternalDtype(other.scalar_type()) != result_type) {
+    inputs[1] = cast.back().get();
+  }
+  if (habana_helpers::getInternalDtype(other.scalar_type()) != result_type) {
     cast.emplace_back(BuildCast(
         this,
         graph,
@@ -94,7 +97,7 @@ void WhereBackend::AddNode(
         other.sizes(),
         other.scalar_type(),
         result_type));
-    inputs[2] = cast[0].get();
+    inputs[2] = cast.back().get();
   }
 
   update_guid_dtype(guid_, result_type);

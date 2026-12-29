@@ -36,12 +36,84 @@ struct EmptyBatchData {
       : size(std::move(size)), dtype(dtype), stride(std::move(stride)) {}
 };
 
+struct EmptyBatchSpec {
+  struct Entry {
+    std::vector<int64_t> size;
+    at::ScalarType dtype;
+    std::optional<std::vector<int64_t>> stride;
+  };
+  std::vector<Entry> entries;
+  std::string launch_name;
+
+  EmptyBatchSpec(
+      const std::vector<EmptyBatchData>& batch,
+      std::string graph_name)
+      : launch_name(std::move(graph_name)) {
+    if (auto pos = launch_name.find("_fx"); pos != std::string::npos) {
+      launch_name.replace(pos + 1, 2, "jit");
+    }
+    entries.reserve(batch.size());
+    for (const auto& el : batch) {
+      HABANA_ASSERT(
+          THPDtype_Check(el.dtype.ptr()),
+          "Expected torch.dtype in EmptyBatchData");
+      at::ScalarType dtype_c =
+          reinterpret_cast<THPDtype*>(el.dtype.ptr())->scalar_type;
+      auto dtype = dtype_or_default(dtype_c);
+      HABANA_ASSERT(habana_helpers::is_supported_type(dtype));
+      entries.push_back({el.size, dtype, el.stride});
+    }
+  }
+};
+
+torch::jit::Stack unpack_inputs_fast(const py::tuple& inputs) {
+  const Py_ssize_t n_inputs = PyTuple_GET_SIZE(inputs.ptr());
+  torch::jit::Stack stack;
+  stack.reserve(static_cast<size_t>(n_inputs));
+  for (Py_ssize_t i = 0; i < n_inputs; ++i) {
+    PyObject* item = PyTuple_GET_ITEM(inputs.ptr(), i);
+    if (THPVariable_Check(item)) {
+      stack.emplace_back(THPVariable_Unpack(item));
+    } else {
+      stack.push_back(
+          torch::jit::toTypeInferredIValue(py::reinterpret_borrow<py::object>(item)));
+    }
+  }
+  return stack;
+}
+
+py::object wrap_tensor_outputs_fast(std::vector<at::Tensor>& outputs) {
+  if (outputs.empty()) {
+    return py::none();
+  }
+  if (outputs.size() == 1) {
+    PyObject* obj = THPVariable_Wrap(std::move(outputs[0]));
+    if (!obj) {
+      throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::object>(obj);
+  }
+  py::tuple out_tuple(outputs.size());
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    PyObject* obj = THPVariable_Wrap(std::move(outputs[i]));
+    if (!obj) {
+      throw py::error_already_set();
+    }
+    PyTuple_SET_ITEM(out_tuple.ptr(), static_cast<Py_ssize_t>(i), obj);
+  }
+  return out_tuple;
+}
+
 std::vector<at::Tensor> batch_empty(const std::vector<EmptyBatchData>& batch) {
   auto* allocator = habana::getHABANADeviceAllocator();
   constexpr c10::DispatchKeySet hpu_ks(c10::DispatchKey::HPU);
 
   std::vector<at::Tensor> result;
+  result.reserve(batch.size());
   for (const auto& el : batch) {
+    HABANA_ASSERT(
+        THPDtype_Check(el.dtype.ptr()),
+        "Expected torch.dtype in EmptyBatchData");
     at::ScalarType dtype_c =
         reinterpret_cast<THPDtype*>(el.dtype.ptr())->scalar_type;
     auto dtype = dtype_or_default(dtype_c);
@@ -178,12 +250,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       [](size_t recipe_id,
          const py::tuple& inputs,
          std::vector<at::Tensor>& outputs,
-         std::string& parent_graph_name) {
-        torch::jit::Stack stack;
-        stack.reserve(inputs.size());
-        for (const auto& obj : inputs) {
-          stack.push_back(torch::jit::toTypeInferredIValue(obj));
-        }
+         const std::string& parent_graph_name) {
+        auto stack = unpack_inputs_fast(inputs);
 
         auto& graph_storage{habana::graph::GraphStorage::get()};
         stack = graph_storage.launch_recipe(
@@ -192,18 +260,45 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         if (outputs.empty()) {
           return torch::jit::createPyObjectForStack(std::move(stack));
         }
-
-        torch::jit::Stack out_stack;
-        for (size_t idx = 0; idx < outputs.size(); idx++) {
-          out_stack.emplace_back(outputs[idx]);
-        }
-        return torch::jit::createPyObjectForStack(std::move(out_stack));
+        return wrap_tensor_outputs_fast(outputs);
       },
       py::return_value_policy::copy,
       py::arg("recipe_id"),
       py::arg("inputs"),
       py::arg("outputs"),
       py::arg("parent_graph_name"));
+  m.def(
+      "graph_launch_fast",
+      [](size_t recipe_id,
+         const py::tuple& inputs,
+         const EmptyBatchSpec& out_spec) {
+        auto stack = unpack_inputs_fast(inputs);
+
+        std::vector<at::Tensor> outputs;
+        if (!out_spec.entries.empty()) {
+          auto* allocator = habana::getHABANADeviceAllocator();
+          constexpr c10::DispatchKeySet hpu_ks(c10::DispatchKey::HPU);
+          outputs.reserve(out_spec.entries.size());
+          for (const auto& el : out_spec.entries) {
+            if (!el.stride.has_value()) {
+              outputs.emplace_back(at::detail::empty_generic(
+                  el.size, allocator, hpu_ks, el.dtype, {}));
+            } else {
+              outputs.emplace_back(at::detail::empty_strided_generic(
+                  el.size, el.stride.value(), allocator, hpu_ks, el.dtype));
+            }
+          }
+        }
+
+        auto& graph_storage{habana::graph::GraphStorage::get()};
+        stack = graph_storage.launch_recipe(
+            recipe_id, stack, outputs, out_spec.launch_name);
+
+        if (outputs.empty()) {
+          return torch::jit::createPyObjectForStack(std::move(stack));
+        }
+        return wrap_tensor_outputs_fast(outputs);
+      });
   m.def("reset_seeds", []() {
     auto& graph_storage{habana::graph::GraphStorage::get()};
     graph_storage.reset_seeds();
@@ -215,6 +310,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
               py::object,
               std::optional<std::vector<int64_t>>>())
       .def_readwrite("size", &EmptyBatchData::size);
+  py::class_<EmptyBatchSpec>(m, "EmptyBatchSpec")
+      .def(py::init<const std::vector<EmptyBatchData>&, std::string>());
   m.def("batch_empty", &batch_empty, "Create empty tensors");
   py::class_<habana_helpers::RangeInfo>(m, "RangeInfo")
       .def(

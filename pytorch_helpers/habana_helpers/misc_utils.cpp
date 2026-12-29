@@ -16,7 +16,10 @@
 #include "misc_utils.h"
 #include <ATen/Tensor.h>
 #include <dlfcn.h>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include "habana_helpers/logging.h"
 
 using JoinPendingPipelineThreadsFunc = void (*)();
@@ -32,14 +35,57 @@ bool IsHostMemoryThresholdReached() {
       GET_ENV_FLAG_NEW(PT_HPU_HOST_MEMORY_THRESHOLD_PERCENT);
 
   if (host_memory_threshold_percent != 0U) {
-    struct sysinfo si;
-    sysinfo(&si);
-    uint64_t totalram_bytes = si.totalram;
-    uint64_t freeram_avail_bytes = si.freeram;
-    uint64_t host_memory_used_bytes = totalram_bytes - freeram_avail_bytes;
+    // Use MemAvailable from /proc/meminfo so reclaimable Linux page cache
+    // (e.g. mmap'd model weights) does not trigger false recipe cache eviction.
+    uint64_t totalram_bytes = 0;
+    uint64_t availram_bytes = 0;
+    bool have_meminfo = false;
+    struct FileCloser {
+      void operator()(FILE* f) const noexcept {
+        if (f != nullptr) {
+          std::fclose(f);
+        }
+      }
+    };
+    std::unique_ptr<FILE, FileCloser> meminfo(std::fopen("/proc/meminfo", "r"));
+    if (meminfo != nullptr) {
+      char line[256];
+      bool got_total = false;
+      bool got_avail = false;
+      while (fgets(line, sizeof(line), meminfo.get()) != nullptr) {
+        uint64_t kb = 0;
+        if (!got_total && sscanf(line, "MemTotal: %" SCNu64 " kB", &kb) == 1) {
+          totalram_bytes = kb * 1024ULL;
+          got_total = true;
+        } else if (
+            !got_avail &&
+            sscanf(line, "MemAvailable: %" SCNu64 " kB", &kb) == 1) {
+          availram_bytes = kb * 1024ULL;
+          got_avail = true;
+        }
+        if (got_total && got_avail) {
+          have_meminfo = true;
+          break;
+        }
+      }
+    }
+    if (!have_meminfo) {
+      struct sysinfo si{};
+      if (sysinfo(&si) == 0) {
+        const uint64_t unit = si.mem_unit ? static_cast<uint64_t>(si.mem_unit) : 1ULL;
+        totalram_bytes = static_cast<uint64_t>(si.totalram) * unit;
+        availram_bytes =
+            (static_cast<uint64_t>(si.freeram) + static_cast<uint64_t>(si.bufferram)) * unit;
+      }
+    }
+    if (totalram_bytes == 0) {
+      return false;
+    }
+    uint64_t host_memory_used_bytes =
+        totalram_bytes > availram_bytes ? (totalram_bytes - availram_bytes) : 0;
     uint64_t host_memory_threshold_bytes =
-        (totalram_bytes * host_memory_threshold_percent) /
-        100; // NOLINT(readability-magic-numbers)
+        (totalram_bytes / 100ULL) * host_memory_threshold_percent +
+        ((totalram_bytes % 100ULL) * host_memory_threshold_percent) / 100ULL;
     if (host_memory_used_bytes > host_memory_threshold_bytes) {
       static bool warned_once = false;
       if (!warned_once) {
@@ -47,7 +93,7 @@ bool IsHostMemoryThresholdReached() {
         PT_BRIDGE_WARN(
             "Cache eviction started HostMemoryThresholdReached host_memory_used_bytes = ",
             host_memory_used_bytes,
-            "host_memory_threshold_bytes",
+            " host_memory_threshold_bytes = ",
             host_memory_threshold_bytes);
       }
       return true;

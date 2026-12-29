@@ -14,6 +14,7 @@
  */
 #pragma once
 #include <ATen/ATen.h>
+#include <ATen/core/CachingHostAllocator.h>
 #include <c10/core/Allocator.h>
 #include <synapse_api_types.h>
 #include "backend/synapse_helpers/device.h"
@@ -21,17 +22,23 @@
 namespace habana {
 
 at::Allocator* PinnedMemoryAllocator_get();
+at::HostAllocator* PinnedMemoryAllocator_get_host();
 bool PinnedMemoryAllocator_is_pinned(const void* ptr);
 
-class PinnedMemoryAllocator final : public at::Allocator {
+class PinnedMemoryAllocator final : public at::HostAllocator {
  public:
   PinnedMemoryAllocator();
-  ~PinnedMemoryAllocator();
+  ~PinnedMemoryAllocator() override;
   at::DeleterFnPtr raw_deleter() const override;
   static void deleter(void* ptr);
 
   at::DataPtr allocate(size_t size) override;
   void copy_data(void* dest, const void* src, std::size_t count) const override;
+  bool record_event(void* ptr, void* ctx, c10::Stream stream) override;
+  void empty_cache() override;
+  at::HostStats get_stats() override;
+  void reset_accumulated_stats() override;
+  void reset_peak_stats() override;
   // user must manually set active device before calling allocator functions
   static synDeviceId allocator_active_device_id;
 };

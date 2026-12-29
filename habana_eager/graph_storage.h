@@ -41,7 +41,7 @@ class GraphStorage {
       size_t recipe_id,
       torch::jit::Stack& inputs,
       std::vector<at::Tensor>& outputs,
-      std::string& parent_graph_name);
+      const std::string& parent_graph_name);
   void reset_seeds();
 
  private:

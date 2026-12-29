@@ -15,9 +15,11 @@
 #pragma once
 #include <ATen/ATen.h>
 #include <c10/core/Allocator.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <synapse_api_types.h>
 #include <functional>
 #include <map>
+#include <utility>
 #include "backend/backend_meta.h"
 #include "backend/habana_device/HPUStream.h"
 #include "backend/synapse_helpers/device.h"
@@ -52,12 +54,20 @@ at::Allocator* getHABANADeviceAllocator();
  * resources. Conversely, destruction of the HPUDevice to park allocator in
  * a proper state.
  */
-class HPUDeviceAllocator final : public at::Allocator {
+class HPUDeviceAllocator final : public c10::DeviceAllocator {
  public:
   HPUDeviceAllocator();
 
   at::DeleterFnPtr raw_deleter() const override;
-  static void recordStream(const at::DataPtr& ptr, c10::hpu::HPUStream stream);
+  bool initialized() override;
+  void emptyCache(c10::MempoolId_t mempool_id = {0, 0}) override;
+  void recordStream(const at::DataPtr& ptr, c10::Stream stream) override;
+  c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
+      c10::DeviceIndex device) override;
+  void resetAccumulatedStats(c10::DeviceIndex device) override;
+  void resetPeakStats(c10::DeviceIndex device) override;
+  std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex device) override;
+  static void recordStreamHPU(const at::DataPtr& ptr, c10::hpu::HPUStream stream);
 
   void* allocate_impl(size_t size, synStatus& status) const;
   static void deleter(void* ptr);

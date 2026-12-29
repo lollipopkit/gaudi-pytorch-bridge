@@ -2286,7 +2286,11 @@ void HabanaLaunchOpPT::UpdateMaxValues(
     if (input_tensor.isTensor()) {
       auto* tmeta = get_tensor_extra_meta(input_tensor.toTensor());
       auto ivalHash = input_tensor.hash().toInt();
-      auto input_idx = ival_hash_to_input_index_map_[ivalHash];
+      auto input_idx_it = ival_hash_to_input_index_map_.find(ivalHash);
+      if (input_idx_it == ival_hash_to_input_index_map_.end()) {
+        continue;
+      }
+      auto input_idx = input_idx_it->second;
       if (tmeta->get_tensor_type() == HOST_TO_DEVICE_TENSOR &&
           tmeta->peek_H2D_data_for_bucketing()) {
         max_old = &(index2maxvalues[i]);
@@ -3315,21 +3319,26 @@ void HabanaLaunchOpPT::HandleSlicesAndStrides(
         pt_to_synapse_tensors_);
   } else {
     std::unordered_map<uint64_t, std::vector<int64_t>> index2maxvalues;
-    // Currently max update which is less than bucket range issue exists for
-    // slice. If other node needs this, can be added here.
+    // Sync bucket max ranges whenever an op's MAX_SHAPE pass tightens input
+    // max shapes below the calculated bucket range (slice / slice_insert_ds /
+    // slice_scatter_ds), preventing stale bucket cache hits against a narrower
+    // or static-compiled Synapse recipe.
+    const char* node_kind_str = node->kind().toQualString();
     bool updatemax_node =
         ((habana::ShapeInference::GetCurrentPass() ==
           habana::ShapeInfo::InferencePass::MAX_SHAPE) &&
          (habana::ShapeInference::GetMaxPolicyInUse() ==
           habana_helpers::DynamicDimsPolicy::CALCULATED) &&
-         ((strcmp(node->kind().toQualString(), "hpu::slice") == 0) ||
-          strcmp(node->kind().toQualString(), "hpu::slice_ht") == 0));
+         ((strcmp(node_kind_str, "hpu::slice") == 0) ||
+          (strcmp(node_kind_str, "hpu::slice_ht") == 0) ||
+          (strcmp(node_kind_str, "hpu::slice_insert_ds") == 0) ||
+          (strcmp(node_kind_str, "hpu::slice_scatter_ds") == 0)));
     updatemax_graph_ |=
         ((habana::ShapeInference::GetCurrentPass() ==
           habana::ShapeInfo::InferencePass::MAX_SHAPE) &&
          (habana::ShapeInference::GetMaxPolicyInUse() ==
           habana_helpers::DynamicDimsPolicy::CALCULATED) &&
-         strcmp(node->kind().toQualString(), "hpu::slice_ht") == 0);
+         strcmp(node_kind_str, "hpu::slice_ht") == 0);
     if (updatemax_node) {
       FillMaxValues(HabanaKernel, input_stack, index2maxvalues);
     }

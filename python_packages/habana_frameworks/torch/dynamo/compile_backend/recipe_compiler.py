@@ -13,6 +13,7 @@
 # limitations under the License.
 ###############################################################################
 
+import math
 import sys
 
 import habana_frameworks.torch.internal.bridge_config as bc
@@ -61,11 +62,11 @@ def get_input_symbolic(graph_module, inputs):
     MAX_UPPER_SIZE = 1_00_00_000
     MAX_LOWER_SIZE = -1_00_00_000
 
-    def get_input(input_shape):
+    def get_input(input_shape, concrete_shape=None):
         min_shape = []
         max_shape = []
         shape_expr = []
-        for dim in input_shape:
+        for dim_idx, dim in enumerate(input_shape):
             if isinstance(dim, torch.SymInt):
                 node = dim.node
                 expr = node.expr
@@ -74,24 +75,69 @@ def get_input_symbolic(graph_module, inputs):
                 # In the case of expr which has symbolic computation, bound_sympy evaluates them.
                 # https://pytorch.org/docs/stable/generated/torch.fx.experimental.symbolic_shapes.ShapeEnv.html#torch.fx.experimental.symbolic_shapes.ShapeEnv.bound_sympy
                 # expr.xreplace replaces the symbolic variables with their current values and computes the expression.
-                var_range = shape_env.var_to_range.get(expr, None) or shape_env.bound_sympy(expr)
-                var_val = shape_env.var_to_val.get(expr, None) or expr.xreplace(shape_env.var_to_val)
+                var_range = shape_env.var_to_range.get(expr, None)
+                if var_range is None:
+                    var_range = shape_env.bound_sympy(expr)
+                var_to_val = (
+                    shape_env.backed_var_to_val if hasattr(shape_env, "backed_var_to_val") else shape_env.var_to_val
+                )
+                var_val = var_to_val.get(expr, None)
+                if var_val is None:
+                    var_val = expr.xreplace(var_to_val)
                 if not var_range:
                     raise AssertionError(var_val)
+
+                def _is_unbounded(v):
+                    if isinstance(v, sympy.Basic):
+                        return bool(v.free_symbols) or not v.is_finite
+                    if isinstance(v, float):
+                        return not math.isfinite(v)
+                    return False
+
+                lower_unbounded = _is_unbounded(var_range.lower)
+                upper_unbounded = _is_unbounded(var_range.upper)
+                if _is_unbounded(var_val):
+                    # Unbacked or non-finite SymInt: fall back to concrete runtime dimension.
+                    if (
+                        concrete_shape is not None
+                        and dim_idx < len(concrete_shape)
+                        and concrete_shape[dim_idx] is not None
+                    ):
+                        var_val = concrete_shape[dim_idx]
+                    elif not lower_unbounded:
+                        var_val = max(0, min(int(var_range.lower), MAX_UPPER_SIZE))
+                    else:
+                        var_val = 1
                 # if range upper value is greater than MAX_UPPER_SIZE
                 # then allocate min as current val and max as 2*curr val
                 # so that in backend can create dynamic recipe in 1 shot
                 logger.debug("Initial MIN ", var_range.lower)
                 logger.debug("Initial MAX ", var_range.upper)
-                if var_range.upper > MAX_UPPER_SIZE or var_range.lower < MAX_LOWER_SIZE:
+                if (
+                    lower_unbounded
+                    or upper_unbounded
+                    or var_range.upper > MAX_UPPER_SIZE
+                    or var_range.lower < MAX_LOWER_SIZE
+                ):
                     logger.debug(
                         f"WARN: Range {var_range.lower}-{var_range.upper} out of bound using [val, 2*val] as range"
                     )
-                    min_shape.append(np.int64(var_val))
-                    max_shape.append(np.int64(var_val) * 2)
+                    # Preserve a known finite runtime dimension inside the generated range
+                    # while keeping int64 arithmetic overflow-safe.
+                    i64_max = int(np.iinfo(np.int64).max)
+                    i64_min = int(np.iinfo(np.int64).min)
+                    val_int = max(i64_min, min(int(var_val), i64_max))
+                    if val_int >= 0:
+                        hi_int = min(val_int * 2, i64_max)
+                        lo_int = val_int
+                    else:
+                        lo_int = max(val_int * 2, i64_min)
+                        hi_int = val_int
+                    min_shape.append(np.int64(lo_int))
+                    max_shape.append(np.int64(hi_int))
                 else:
-                    min_shape.append(np.int64(var_range.lower))
-                    max_shape.append(np.int64(var_range.upper))
+                    min_shape.append(np.int64(int(var_range.lower)))
+                    max_shape.append(np.int64(int(var_range.upper)))
                 # Simplify the sympy expression so that can be used by Exprtk
                 pexpr = PythonPrinter().doprint
                 sz_str = pexpr(expr)
@@ -125,19 +171,32 @@ def get_input_symbolic(graph_module, inputs):
                         if isinstance(input_meta, FakeTensor | torch.Tensor):
                             input_shape = input_meta.size()
                             logger.debug(f"Getting Min/Max for Tensor {input_node.name}")
-                            min, max, expr = get_input(input_shape)
+                            concrete_shape = (
+                                [
+                                    d if (isinstance(d, int) and not isinstance(d, bool)) else None
+                                    for d in stack_input.size()
+                                ]
+                                if isinstance(stack_input, torch.Tensor)
+                                else None
+                            )
+                            min_shape, max_shape, expr = get_input(input_shape, concrete_shape)
                             rank = len(input_shape)
                             # Use output_strides if available, else fill with default strides of 1
                             # Constant tensor doesn't have the "output_strides" meta information
                             output_strides = input_node.meta.get("output_strides", [[1] * rank])
                             expr_strides = [item for t in output_strides for item in t]
-                            range_info = RangeInfo(min, max, str(expr), str(expr_strides), input_idx)
+                            range_info = RangeInfo(min_shape, max_shape, str(expr), str(expr_strides), input_idx)
                             min_max_shapes.append(range_info)
                         elif isinstance(input_meta, torch.SymInt | int):
                             input_shape = [input_meta]
                             logger.debug(f"Getting Min/Max for Symbol {input_node.name}")
-                            min, max, expr = get_input(input_shape)
-                            range_info = RangeInfo(min, max, str(expr), "INVALID", input_idx)
+                            concrete_shape = (
+                                [stack_input]
+                                if (isinstance(stack_input, int) and not isinstance(stack_input, bool))
+                                else None
+                            )
+                            min_shape, max_shape, expr = get_input(input_shape, concrete_shape)
+                            range_info = RangeInfo(min_shape, max_shape, str(expr), "INVALID", input_idx)
                             min_max_shapes.append(range_info)
                         else:
                             logger.debug(
@@ -146,8 +205,16 @@ def get_input_symbolic(graph_module, inputs):
                     elif "tensor_meta" in input_node.meta:
                         input_meta = input_node.meta["tensor_meta"]
                         input_shape = input_meta.shape
-                        min, max, expr = get_input(input_shape)
-                        range_info = RangeInfo(min, max, str(expr), "INVALID", input_idx)
+                        concrete_shape = (
+                            [
+                                d if (isinstance(d, int) and not isinstance(d, bool)) else None
+                                for d in stack_input.size()
+                            ]
+                            if isinstance(stack_input, torch.Tensor)
+                            else None
+                        )
+                        min_shape, max_shape, expr = get_input(input_shape, concrete_shape)
+                        range_info = RangeInfo(min_shape, max_shape, str(expr), "INVALID", input_idx)
                         min_max_shapes.append(range_info)
                     else:
                         shape = list(stack_input.size())
@@ -186,7 +253,16 @@ class HabanaGraphModule(torch.nn.Module):
         has_random_ops=False,
         is_reusables: list[bool] | None = None,
     ):
-        from ._recipe_compiler_C import EmptyBatchData
+        from ._recipe_compiler_C import (
+            EmptyBatchData,
+            EmptyBatchSpec,
+            RangeInfo,
+            batch_empty,
+            calculate_symval_hashcode,
+            graph_compile,
+            graph_launch,
+            graph_launch_fast,
+        )
 
         if is_reusables is None:
             is_reusables = []
@@ -197,6 +273,15 @@ class HabanaGraphModule(torch.nn.Module):
         self._jit_ir = jit_ir
         self._fx_module = graph_module
         self._in_to_out_dups = graph_module.meta.get("in_to_out_dups", None)
+        self._in_to_out_dups_sorted = (
+            sorted(self._in_to_out_dups.items(), key=lambda item: item[1]) if self._in_to_out_dups is not None else None
+        )
+        self._RangeInfo = RangeInfo
+        self._batch_empty = batch_empty
+        self._calculate_symval_hashcode = calculate_symval_hashcode
+        self._graph_compile = graph_compile
+        self._graph_launch = graph_launch
+        self._graph_launch_fast = graph_launch_fast
         self._outputs_metadata = outputs_metadata.copy()
         self._pholder_symbolic_dict = pholder_symbolic_dict
         self._const_input_indexes = const_input_indexes
@@ -235,6 +320,16 @@ class HabanaGraphModule(torch.nn.Module):
                 del self._outputs_batch_data[output_idx]
                 del self._outputs_metadata[output_idx]
 
+        self._outputs_batch_spec = (
+            EmptyBatchSpec(self._outputs_batch_data, self._name) if not self._ds_output_prealloc else None
+        )
+        self._use_fast_launch = (
+            not self._dynamic
+            and not self._force_static_compile
+            and not self._has_randoms
+            and self._outputs_batch_spec is not None
+        )
+
     @property
     def fx_module(self):
         return self._fx_module
@@ -256,19 +351,25 @@ class HabanaGraphModule(torch.nn.Module):
         return self._jit_ir.str(print_source_info=True)
 
     def __call__(self, *args):
-        outputs = []
-        inputs = tuple(args)
+        # Steady-state static compiled fast path: single positional C++ call
+        # with zero per-call imports, kwargs dicts, or output list round-trips.
+        if self._recipe_id is not None and self._use_fast_launch:
+            out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
+            if self._in_to_out_dups_sorted is not None:
+                out_stack = (
+                    list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
+                )
+                for input_index, output_index in self._in_to_out_dups_sorted:
+                    out_stack.insert(output_index, args[input_index])
+                out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
+            return out_stack
 
-        from ._recipe_compiler_C import (
-            RangeInfo,
-            batch_empty,
-            calculate_symval_hashcode,
-            graph_compile,
-            graph_launch,
-        )
+        inputs = args
 
         curr_symval_hash = (
-            calculate_symval_hashcode(inputs, self._pholder_symbolic_dict) if self._pholder_symbolic_dict else None
+            self._calculate_symval_hashcode(inputs, self._pholder_symbolic_dict)
+            if self._pholder_symbolic_dict
+            else None
         )
 
         if self._ds_output_prealloc:
@@ -287,7 +388,7 @@ class HabanaGraphModule(torch.nn.Module):
                 ):
                     output.size = size
 
-        outputs = batch_empty(self._outputs_batch_data)
+        outputs = self._batch_empty(self._outputs_batch_data)
 
         # If force_static_compile enabled, recipe will
         # compile in static flow, even if fx-graph is dynamic
@@ -306,8 +407,8 @@ class HabanaGraphModule(torch.nn.Module):
             if self._dynamic:
                 self._range_list, self._has_dynamic_marked_tensors = get_input_symbolic(self._fx_module, inputs)
                 if self._has_randoms:
-                    self._range_list.insert(0, RangeInfo([1], [1], "1", "1", 0))
-                    self._range_list.insert(1, RangeInfo([1], [1], "1", "1", 1))
+                    self._range_list.insert(0, self._RangeInfo([1], [1], "1", "1", 0))
+                    self._range_list.insert(1, self._RangeInfo([1], [1], "1", "1", 1))
 
             is_reusable = tuple(self.is_reusables)
             if self._has_randoms:
@@ -315,7 +416,7 @@ class HabanaGraphModule(torch.nn.Module):
                 if len(is_reusable) > 0:
                     is_reusable = (False, False) + is_reusable
 
-            self._recipe_id = graph_compile(
+            self._recipe_id = self._graph_compile(
                 graph=self._jit_ir,
                 parent_graph_name=self._name,
                 inputs=inputs,
@@ -338,14 +439,12 @@ class HabanaGraphModule(torch.nn.Module):
         elif self._has_randoms:
             inputs = (None, None) + inputs
 
-        out_stack = graph_launch(
-            recipe_id=self._recipe_id, inputs=inputs, outputs=outputs, parent_graph_name=self._name
-        )
+        out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
 
         # insert the inputs into the out stack
-        if self._in_to_out_dups is not None:
+        if self._in_to_out_dups_sorted is not None:
             out_stack = list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
-            for input_index, output_index in sorted(self._in_to_out_dups.items(), key=lambda item: item[1]):
+            for input_index, output_index in self._in_to_out_dups_sorted:
                 out_stack.insert(output_index, args[input_index])
             out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
 
@@ -355,6 +454,7 @@ class HabanaGraphModule(torch.nn.Module):
         for n in self._fx_module.graph.nodes:
             if is_random_op(n):
                 self._has_randoms = True
+                self._use_fast_launch = False
                 return
 
 

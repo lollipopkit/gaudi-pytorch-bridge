@@ -15,6 +15,7 @@
 
 import operator
 
+from habana_frameworks.torch import _hpu_C
 import habana_frameworks.torch.internal.bridge_config as bc
 from habana_frameworks.torch.dynamo.compile_backend import config as hpu_backend_config
 from habana_frameworks.torch.dynamo.debug_utils.logger import get_compile_backend_logger
@@ -276,9 +277,17 @@ def check_for_default_op_support(op_name, node, is_dynamic):
         parameter = node.val_kwargs.get(restrictions[0])
         if parameter in restrictions[1]:
             return True, "Graph support based on hpu_supported_ops_restricted"
-    # Enable torch.compile for user's CustomOp API
-    if hasattr(node.target, "namespace") and node.target.namespace == "custom_op":
-        return True, "Graph support for user's CustomOp"
+    # Enable torch.compile for user's CustomOp API (any namespace registered in KernelRegistry)
+    if hasattr(node.target, "namespace"):
+        if node.target.namespace == "custom_op":
+            return True, "Graph support for user's CustomOp"
+        if (
+            node.target.namespace != "aten"
+            and callable(getattr(node.target, "name", None))
+            and hasattr(_hpu_C, "is_user_custom_op")
+            and _hpu_C.is_user_custom_op(node.target.name())
+        ):
+            return True, "Graph support for registered user CustomOp"
     return False, ""
 
 
@@ -303,6 +312,11 @@ def check_for_default_fallback(op_name, node, is_dynamic=False):
     # eager fallback will take place
     if op_name in hpu_ds_fallback_list and is_dynamic:
         return True, "Op not supported in dynamic shapes flow"
+
+    if op_name == "gather" and is_dynamic:
+        inp = node.val_args[0] if len(node.val_args) > 0 else node.val_kwargs.get("input")
+        if isinstance(inp, torch.Tensor) and inp.dtype == torch.int64 and inp.dim() >= 5:
+            return True, "5D int64 gather not supported in dynamic shapes flow"
 
     # representing scalar float value NaN in JIT fails, by being pasted as
     # literal nan and interpreted as reference to global variable nan imported

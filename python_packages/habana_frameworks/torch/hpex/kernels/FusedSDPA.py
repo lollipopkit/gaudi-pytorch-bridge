@@ -81,6 +81,70 @@ def gqa_output_reshape(tensor):
     return tensor.reshape(new_shape)
 
 
+def _contiguous_preserving_broadcast(t: torch.Tensor) -> torch.Tensor:
+    if t.is_contiguous():
+        return t
+    if any(s == 0 for s in t.stride()):
+        orig_shape = t.shape
+        base = t
+        for dim, stride in enumerate(t.stride()):
+            if stride == 0 and base.shape[dim] > 1:
+                base = base.narrow(dim, 0, 1)
+        return base.contiguous().expand(orig_shape)
+    return t.contiguous()
+
+
+def _run_sdpa_fwd_inference_tile(
+    q,
+    k,
+    v,
+    attn_mask,
+    dropout_p,
+    scale,
+    is_causal,
+    softmax_mode,
+    recompute,
+    seq_padding_type,
+    window_size,
+    sink,
+    gqa,
+):
+    if gqa:
+        q, k, v, attn_mask = gqa_input_reshape_fwd(q, k, v, attn_mask)
+    if recompute:
+        out, _, _, _ = torch.ops.hpu.sdpa_recomp_fwd(
+            q,
+            k,
+            v,
+            attn_mask,
+            dropout_p,
+            scale,
+            is_causal,
+            False,
+            softmax_mode,
+            None,
+            seq_padding_type,
+            window_size,
+            sink,
+        )
+    else:
+        out, _, _ = torch.ops.hpu.sdpa_fwd(
+            q,
+            k,
+            v,
+            attn_mask,
+            dropout_p,
+            scale,
+            is_causal,
+            softmax_mode,
+            None,
+            seq_padding_type,
+        )
+    if gqa:
+        out = gqa_output_reshape(out)
+    return out
+
+
 def sdpa_fwd_wrapper(
     ctx,
     q,
@@ -151,20 +215,87 @@ def sdpa_fwd_wrapper(
         if not (q_dtype == torch.bfloat16):
             raise AssertionError("softmax_mode = fp32 is supported only when q/k/v inputs are BF16")
 
-    # if attention mask is 2D (Nt, Ns) expand it to Q rank
-    # along with the same batch size
-    if attn_mask is not None and attn_mask.dim() == 2:
+    # if attention mask is 2D (Nt, Ns) record expansion shape for tiling before expanding
+    mask_was_2d = attn_mask is not None and attn_mask.dim() == 2
+    mask_2d_rank_diff = 0
+    if mask_was_2d:
         assert attn_mask.shape[0] == q.shape[-2] and attn_mask.shape[1] == k.shape[-2], (
             "unsupported 2D attention mask, the shape is not (Nt, Ns)"
         )
-        new_attn_mask_shape = [q.shape[0], attn_mask.shape[0], attn_mask.shape[1]]
-        # the -1 is an already added batch_size
-        rank_diff = q.dim() - attn_mask.dim() - 1
-        if rank_diff > 0:
-            new_attn_mask_shape[1:1] = rank_diff * [1]
-        attn_mask = attn_mask.expand(new_attn_mask_shape)
+        mask_2d_rank_diff = q.dim() - attn_mask.dim() - 1
+        logical_mask_shape = [q.shape[0], *([1] * max(0, mask_2d_rank_diff)), attn_mask.shape[0], attn_mask.shape[1]]
+    else:
+        logical_mask_shape = list(attn_mask.shape) if attn_mask is not None else []
 
     gqa = is_gqa(q, k)
+
+    # Guard against Synapse FusedSDPA 32-bit byte-stride overflow (>= 2 GiB attn_mask
+    # silently produces NaN): non-recursively tile along query dim while preserving
+    # the outer resolved `recompute` mode (avoiding tail-chunk recompute/sink flips).
+    # Note: skipped under symbolic dynamic=True shapes when mask dims are SymInt.
+    if (
+        not requires_backward
+        and attn_mask is not None
+        and len(logical_mask_shape) >= 3
+        and not is_causal
+        and not return_attn_probs
+        and not return_dropout_mask
+        and valid_seq_len is None
+        and window_size == (-1, -1)
+    ):
+        q_len = q.shape[-2]
+        m_len = logical_mask_shape[-2]
+        if (
+            isinstance(q_len, int)
+            and isinstance(m_len, int)
+            and q_len > 1
+            and m_len == q_len
+            and all(isinstance(d, int) for d in logical_mask_shape)
+        ):
+            max_bias_bytes = (1 << 31) - (1 << 24)
+            bytes_per_q = (math.prod(logical_mask_shape) // q_len) * attn_mask.element_size()
+            if bytes_per_q > 0 and bytes_per_q * q_len >= max_bias_bytes:
+                chunk_q = max(1, (max_bias_bytes - 1) // bytes_per_q)
+                if chunk_q >= 128:
+                    chunk_q = (chunk_q // 128) * 128
+                if chunk_q < q_len:
+                    out_chunks = []
+                    for start in range(0, q_len, chunk_q):
+                        length = min(chunk_q, q_len - start)
+                        q_tile = q.narrow(-2, start, length).contiguous()
+                        if mask_was_2d:
+                            m_slice = attn_mask.narrow(0, start, length).contiguous()
+                            tile_mask_shape = [
+                                q_tile.shape[0],
+                                *([1] * max(0, mask_2d_rank_diff)),
+                                length,
+                                k.shape[-2],
+                            ]
+                            m_tile = m_slice.expand(tile_mask_shape)
+                        else:
+                            m_tile = _contiguous_preserving_broadcast(attn_mask.narrow(-2, start, length))
+                        out_chunks.append(
+                            _run_sdpa_fwd_inference_tile(
+                                q_tile,
+                                k,
+                                v,
+                                m_tile,
+                                dropout_p,
+                                scale,
+                                False,
+                                softmax_mode,
+                                recompute,
+                                seq_padding_type,
+                                window_size,
+                                sink,
+                                gqa,
+                            )
+                        )
+                    return torch.cat(out_chunks, dim=-2)
+
+    if mask_was_2d:
+        attn_mask = attn_mask.expand(logical_mask_shape)
+
     if gqa:
         q, k, v, attn_mask = gqa_input_reshape_fwd(q, k, v, attn_mask)
     if recompute:

@@ -13,6 +13,8 @@
  * limitations under the License.
  */
 #include "HPUAllocator.h"
+#include <algorithm>
+#include <atomic>
 #include <synapse_api.h>
 #include <synapse_api_types.h>
 #include "HPUGuardImpl.h"
@@ -24,12 +26,29 @@
 
 namespace habana {
 
+namespace {
+std::atomic<int64_t> g_live_client_allocs{0};
+std::atomic<int64_t> g_peak_active_allocs{0};
+std::atomic<uint64_t> g_accum_alloc_baseline{0};
+std::atomic<uint64_t> g_accum_free_baseline{0};
+
+void update_peak_active_allocs(int64_t current) {
+  int64_t prev = g_peak_active_allocs.load(std::memory_order_relaxed);
+  while (current > prev &&
+         !g_peak_active_allocs.compare_exchange_weak(
+             prev, current, std::memory_order_relaxed)) {
+  }
+}
+} // namespace
+
 synDeviceId HPUDeviceAllocator::allocator_active_device_id =
     SYN_INVALID_DEVICE_ID;
 
 HPUDeviceAllocator& getRawHpuDeviceAllocator() {
-  static HPUDeviceAllocator hpu_device_allocator;
-  return hpu_device_allocator;
+  // Intentionally leaked: registered globally in libc10 without an unregister
+  // hook, so it must outlive static teardown of libhabana_pytorch_backend.so.
+  static auto* hpu_device_allocator = new HPUDeviceAllocator();
+  return *hpu_device_allocator;
 }
 
 at::DataPtr CreateDataPtr(void* v_ptr, size_t num_bytes) {
@@ -160,6 +179,11 @@ void HPUDeviceAllocator::real_deleter(void* ptr) {
       status = device.get_device_memory().free(alloc_ctx->data_ptr);
     }
     delete alloc_ctx; // NOLINT(cppcoreguidelines-owning-memory)
+    int64_t prev = g_live_client_allocs.load(std::memory_order_relaxed);
+    while (prev > 0 &&
+           !g_live_client_allocs.compare_exchange_weak(
+               prev, prev - 1, std::memory_order_relaxed)) {
+    }
   } else {
     if (common::IsRecordStreamEnabled()) {
       status = device.get_device_memory().free_with_stream(ptr);
@@ -227,6 +251,10 @@ at::DataPtr HPUDeviceAllocator::allocate(size_t num_bytes) {
 
     HABANA_ASSERT(nullptr != v_ptr, "memory corruption");
 
+    const int64_t live =
+        g_live_client_allocs.fetch_add(1, std::memory_order_relaxed) + 1;
+    update_peak_active_allocs(live);
+
     PT_DEVICE_DEBUG("successful memory alloc, requested size ", num_bytes);
   }
 
@@ -237,7 +265,103 @@ at::DeleterFnPtr HPUDeviceAllocator::raw_deleter() const {
   return &HPUDeviceAllocator::deleter;
 }
 
+bool HPUDeviceAllocator::initialized() {
+  return HPUDeviceContext::is_device_acquired();
+}
+
+void HPUDeviceAllocator::emptyCache(
+    [[maybe_unused]] c10::MempoolId_t mempool_id) {}
+
 void HPUDeviceAllocator::recordStream(
+    const at::DataPtr& ptr,
+    c10::Stream stream) {
+  if (stream.device_type() != c10::DeviceType::HPU) {
+    return;
+  }
+  recordStreamHPU(ptr, c10::hpu::HPUStream(stream));
+}
+
+c10::CachingDeviceAllocator::DeviceStats HPUDeviceAllocator::getDeviceStats(
+    [[maybe_unused]] c10::DeviceIndex device_idx) {
+  c10::CachingDeviceAllocator::DeviceStats out{};
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return out;
+  }
+  auto& device = HPUDeviceContext::get_device();
+  synapse_helpers::MemoryStats stats{};
+  device.get_device_memory().get_memory_stats(&stats);
+  constexpr size_t kAgg =
+      static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+  const int64_t current_allocs =
+      static_cast<int64_t>(stats.total_allocs - stats.total_frees);
+  update_peak_active_allocs(current_allocs);
+
+  const uint64_t alloc_base =
+      g_accum_alloc_baseline.load(std::memory_order_relaxed);
+  const uint64_t free_base =
+      g_accum_free_baseline.load(std::memory_order_relaxed);
+
+  out.allocated_bytes[kAgg].current = static_cast<int64_t>(stats.bytes_in_use);
+  out.allocated_bytes[kAgg].peak = static_cast<int64_t>(
+      std::max(stats.peak_bytes_in_use, stats.bytes_in_use));
+  out.reserved_bytes[kAgg].current = static_cast<int64_t>(
+      stats.total_size != 0 ? stats.total_size : stats.memory_limit);
+  out.reserved_bytes[kAgg].peak = static_cast<int64_t>(stats.memory_limit);
+  out.allocation[kAgg].current = current_allocs;
+  out.allocation[kAgg].peak = std::max(
+      current_allocs, g_peak_active_allocs.load(std::memory_order_relaxed));
+  out.allocation[kAgg].allocated = stats.total_allocs >= alloc_base
+      ? static_cast<int64_t>(stats.total_allocs - alloc_base)
+      : 0;
+  out.allocation[kAgg].freed = stats.total_frees >= free_base
+      ? static_cast<int64_t>(stats.total_frees - free_base)
+      : 0;
+  return out;
+}
+
+void HPUDeviceAllocator::resetAccumulatedStats(
+    [[maybe_unused]] c10::DeviceIndex device_idx) {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return;
+  }
+  // Snapshot monotonic total_allocs/total_frees baselines instead of calling
+  // clear_memory_stats(), which resets num_allocs/num_frees and peak_bytes_in_use.
+  synapse_helpers::MemoryStats stats{};
+  HPUDeviceContext::get_device().get_device_memory().get_memory_stats(&stats);
+  g_accum_alloc_baseline.store(stats.total_allocs, std::memory_order_relaxed);
+  g_accum_free_baseline.store(stats.total_frees, std::memory_order_relaxed);
+}
+
+void HPUDeviceAllocator::resetPeakStats(
+    [[maybe_unused]] c10::DeviceIndex device_idx) {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return;
+  }
+  auto& mem = HPUDeviceContext::get_device().get_device_memory();
+  mem.reset_peak_memory_stats();
+  synapse_helpers::MemoryStats stats{};
+  mem.get_memory_stats(&stats);
+  const int64_t current_allocs =
+      static_cast<int64_t>(stats.total_allocs - stats.total_frees);
+  g_peak_active_allocs.store(current_allocs, std::memory_order_relaxed);
+}
+
+std::pair<size_t, size_t> HPUDeviceAllocator::getMemoryInfo(
+    [[maybe_unused]] c10::DeviceIndex device_idx) {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return {0, 0};
+  }
+  uint64_t free_mem = 0;
+  uint64_t total_mem = 0;
+  auto& device = HPUDeviceContext::get_device();
+  if (synDeviceGetMemoryInfo(device.id(), &free_mem, &total_mem) !=
+      synSuccess) {
+    return {0, 0};
+  }
+  return {static_cast<size_t>(free_mem), static_cast<size_t>(total_mem)};
+}
+
+void HPUDeviceAllocator::recordStreamHPU(
     const at::DataPtr& ptr,
     c10::hpu::HPUStream stream) {
   if (!common::IsRecordStreamEnabled()) {

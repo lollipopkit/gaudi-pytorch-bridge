@@ -183,12 +183,14 @@ class AccThreadPoolFast final : public AccThreadPoolBase {
 
   std::thread thread_;
   std::atomic_bool stop_;
+  std::atomic_bool has_exception_{false};
+  std::mutex ex_mutex_;
   std::exception_ptr ex_ptr_;
 
   // Check if no exception has been thrown by any task_. If excpetion occured
   // then rethrow it in the main thread.
   void checkNoException();
   void main_loop();
-  void executePendingTask(std::function<void()>&& task);
+  void executePendingTask(AccTaskInternal&& task);
 };
 } // namespace habana_lazy

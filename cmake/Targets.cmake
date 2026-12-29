@@ -91,8 +91,12 @@ function(set_up_link_options target_name)
   target_link_options(${target_name} PRIVATE -Wl,-z,noexecstack)
   # Enable Read-Only Relocation as required by SDL
   target_link_options(${target_name} PRIVATE -Wl,-z,relro)
-  # Enable Position Independent Execution as required by SDL
-  target_link_options(${target_name} PRIVATE -pie)
+  # Enable Position Independent Execution for executables (not SHARED/MODULE
+  # libraries, where -pie after -shared makes GCC 13 link Scrt1.o)
+  get_target_property(target_type ${target_name} TYPE)
+  if(target_type STREQUAL "EXECUTABLE")
+    target_link_options(${target_name} PRIVATE -pie)
+  endif()
 endfunction()
 
 function(link_libstdcxx_nonshared target_name)

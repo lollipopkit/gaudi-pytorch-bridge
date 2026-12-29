@@ -339,27 +339,31 @@ synStatus host_memory::uncached_free(void* ptr) {
   return synSuccess;
 }
 
+void host_memory::empty_cache() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  dropCache();
+}
+
 void host_memory::dropCache() {
-  // Free and erase non-allocated blocks.
+  // Pass 1: free and erase unreferenced real allocations.
   for (auto it = blocks_.begin(); it != blocks_.end();) {
     Block& block = it->second;
     if (!block.allocated && block.real_allocation && block.ref_count == 0) {
-      // If non-allocated real allocation with no allocated unreal allocations
-      // referring it.
       free_memory(block.ptr, block.is_huge_page, block.real_allocation_size);
       available_.erase(block);
       it = blocks_.erase(it);
-    } else if (
-        !block.allocated && !block.real_allocation &&
-        (blocks_.count(block.real_allocation_ptr) == 0 ||
-         blocks_.at(block.real_allocation_ptr).ref_count == 0)) {
-      // If non-allocated unreal allocation with real allocation already freed
-      // or without any unreal allocations referring it.
+    } else {
+      ++it;
+    }
+  }
+  // Pass 2: erase unreal sub-blocks whose real allocation was freed above.
+  for (auto it = blocks_.begin(); it != blocks_.end();) {
+    Block& block = it->second;
+    if (!block.allocated && !block.real_allocation &&
+        blocks_.count(block.real_allocation_ptr) == 0) {
       available_.erase(block);
       it = blocks_.erase(it);
     } else {
-      // If the block is allocated or the ref count is not zero or unreal
-      // allocation with real allocation in use.
       ++it;
     }
   }

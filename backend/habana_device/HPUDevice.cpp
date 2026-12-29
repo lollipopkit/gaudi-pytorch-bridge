@@ -14,9 +14,12 @@
  */
 
 #include "backend/habana_device/HPUDevice.h"
+#include "backend/habana_device/hpu_pipeline_enqueue.h"
 #include <c10/util/thread_name.h>
 #include <synapse_api_types.h>
+#include <atomic>
 #include <memory>
+#include <shared_mutex>
 #include "backend/habana_device/HPUAllocator.h"
 #include "backend/habana_device/PinnedMemoryAllocator.h"
 #include "backend/habana_device/hpu_cached_devices.h"
@@ -72,6 +75,9 @@ class HPUDeviceContextImpl {
 };
 
 std::unique_ptr<HPUDeviceContextImpl> HPUDeviceContextImpl::device_context{};
+std::atomic<bool> g_device_acquired{false};
+std::shared_mutex g_pipeline_rw_mu;
+bool g_pipeline_active{false};
 
 void HPUDeviceContextImpl::JoinAllThreads() {
   if (!lowering_thread_) {
@@ -117,6 +123,7 @@ void HPUDeviceContextImpl::CreateDevice() {
     TORCH_HABANA_CHECK(error.status, error.error);
   } else {
     device_ = std::get<synapse_helpers::device_handle>(device_ptr_or_error);
+    g_device_acquired.store(true, std::memory_order_release);
   }
 }
 
@@ -138,6 +145,10 @@ void HPUDeviceContextImpl::Init() {
       GET_ENV_FLAG_NEW(PT_HPU_COMPILE_THREAD_POOL_SIZE));
   lowering_thread_ = std::make_unique<PipeSingleThreadpool>(
       true, []() { c10::setThreadName("Pipeline Lowering Thread"); });
+  {
+    std::unique_lock<std::shared_mutex> lock(g_pipeline_rw_mu);
+    g_pipeline_active = true;
+  }
   constant_information_ = ConstantInformationPtr();
   scalar_cache_ = std::make_unique<backend::ScalarCache>();
   h2d_scales_cache_ = std::make_unique<backend::H2dScalesCache>();
@@ -151,6 +162,12 @@ void HPUDeviceContextImpl::Init() {
 }
 
 void HPUDeviceContextImpl::ThreadsRelease() {
+  // Block new async pipeline enqueues before draining and destroying pools so
+  // concurrent stream/event teardown can never race lowering_thread_.reset().
+  {
+    std::unique_lock<std::shared_mutex> lock(g_pipeline_rw_mu);
+    g_pipeline_active = false;
+  }
   // Make sure all pipeline tasks finished before the reset
   JoinPipelineThreads();
   common::PipelineDeleter::instance().uninstall();
@@ -198,6 +215,7 @@ void HPUDeviceContextImpl::Finish() {
         " other references ");
   }
 
+  g_device_acquired.store(false, std::memory_order_release);
   device_.reset();
 
   habana::HPUDeviceAllocator::allocator_active_device_id =
@@ -221,6 +239,27 @@ void join_pipeline_threads() {
 
 void join_lowering_thread() {
   HPUDeviceContextImpl::instance().JoinLoweringThread();
+}
+
+bool enqueue_pipeline_execute(std::function<void()> task) {
+  std::shared_lock<std::shared_mutex> lock(g_pipeline_rw_mu);
+  if (!g_pipeline_active) {
+    return false;
+  }
+  auto& impl = HPUDeviceContextImpl::instance();
+  if (!impl.lowering_thread_ || !impl.execute_thread_) {
+    return false;
+  }
+  // Bypass ThrottlePool::throttleIfNeeded() so lightweight stream/event control
+  // tasks never block while holding g_pipeline_rw_mu or self-deadlock on worker
+  // threads.
+  impl.lowering_thread_->habana_helpers::SingleThreadPool::enqueue(
+      [task = std::move(task)]() mutable {
+        HPUDeviceContextImpl::instance()
+            .execute_thread_->habana_helpers::SingleThreadPool::enqueue(
+                std::move(task));
+      });
+  return true;
 }
 
 bool get_exception_occurred() {
@@ -437,7 +476,7 @@ std::shared_ptr<synapse_helpers::TimeSlot> create_time_slot(
 }
 
 bool is_device_acquired() {
-  return static_cast<bool>(HPUDeviceContextImpl::instance().device_);
+  return g_device_acquired.load(std::memory_order_acquire);
 }
 
 void synchronize_device() {

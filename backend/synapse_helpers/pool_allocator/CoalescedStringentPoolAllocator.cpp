@@ -1355,7 +1355,7 @@ void CoalescedStringentPooling::clear_stats() const {
 
 void CoalescedStringentPooling::reset_peak_mem_stats() const {
   const std::lock_guard<std::mutex> lock(sp_mutex);
-  stats.peak_bytes_in_use = 0;
+  stats.peak_bytes_in_use = stats.bytes_in_use;
 }
 
 } // namespace synapse_helpers::pool_allocator

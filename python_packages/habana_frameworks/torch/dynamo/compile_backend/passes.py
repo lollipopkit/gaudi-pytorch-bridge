@@ -14,6 +14,7 @@
 ###############################################################################
 
 import copy
+import math
 import operator
 import os
 import queue
@@ -40,7 +41,8 @@ from habana_frameworks.torch.utils.version_checker import is_pytorch_at_least, i
 import torch
 import torch.fx
 from torch.fx.experimental.proxy_tensor import py_sym_types
-from torch.fx.node import map_arg
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.node import Node, map_arg
 from torch.fx.passes.operator_support import OperatorSupport
 from torch.fx.passes.tools_common import stable_topological_sort
 
@@ -2016,9 +2018,67 @@ def pass_detect_reusable_inputs_for_partition(ctx: OptimizerContext):
         )
 
     def is_inplaced_node(node: Node):
-        return node.op == "call_function" and (
-            node.target.__name__.split(".")[0].endswith("_") or node.target == torch.ops.hpu.weight_permutation
-        )
+        if node.op == "call_function":
+            target = node.target
+            schema = getattr(target, "_schema", None)
+            if schema is not None and getattr(schema, "is_mutable", False):
+                return True
+            base = getattr(target, "__name__", "").split(".")[0]
+            return (base.endswith("_") and not base.endswith("__")) or target == torch.ops.hpu.weight_permutation
+        return False
+
+    aliased_inputs_cache: dict[str, set[int]] = {}
+
+    def get_partition_aliased_inputs(submod_target: str) -> set[int]:
+        if submod_target in aliased_inputs_cache:
+            return aliased_inputs_cache[submod_target]
+        submod = ctx.graph_module.get_submodule(submod_target)
+        aliased: set[int] = set()
+        in_nodes = [n for n in submod.graph.nodes if n.op == "placeholder"]
+
+        def node_mutates_arg(user_node: Node, arg_node: Node) -> bool:
+            if not is_inplaced_node(user_node):
+                return False
+            schema = getattr(user_node.target, "_schema", None)
+            if schema is not None and getattr(schema, "is_mutable", False):
+                found_write_arg = False
+                for arg_idx, arg_schema in enumerate(schema.arguments):
+                    alias = arg_schema.alias_info
+                    if alias is not None and alias.is_write:
+                        found_write_arg = True
+                        if arg_idx < len(user_node.args) and user_node.args[arg_idx] is arg_node:
+                            return True
+                        if arg_schema.name in user_node.kwargs and user_node.kwargs[arg_schema.name] is arg_node:
+                            return True
+                if found_write_arg:
+                    return False
+            return bool(user_node.args) and user_node.args[0] is arg_node
+
+        for in_idx, in_node in enumerate(in_nodes):
+            visited = set()
+            worklist = [in_node]
+            while worklist:
+                curr = worklist.pop()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                for u in curr.users:
+                    if u.op == "output":
+                        aliased.add(in_idx)
+                        worklist.clear()
+                        break
+                    if node_mutates_arg(u, curr):
+                        # Mutated in-place inside the partition: cannot be overwritten as a reusable buffer.
+                        aliased.add(in_idx)
+                        worklist.clear()
+                        break
+                    if (
+                        (is_view_node(u) and bool(u.args) and u.args[0] is curr)
+                        or (u.op == "call_function" and u.target == operator.getitem and u.args[0] is curr)
+                    ):
+                        worklist.append(u)
+        aliased_inputs_cache[submod_target] = aliased
+        return aliased
 
     def is_shared_with_partition_input(node: Node):
         if node.op == "call_module":
@@ -2038,10 +2098,24 @@ def pass_detect_reusable_inputs_for_partition(ctx: OptimizerContext):
 
         return out_idx in out_to_in_dups
 
+    def user_exposes_arg_as_alias(user_node: Node, arg_node: Node) -> bool:
+        if user_node.op != "call_module":
+            return False
+        submod = ctx.graph_module.get_submodule(user_node.target)
+        in_to_out_dups = submod.meta.get("in_to_out_dups", {})
+        aliased_inputs = get_partition_aliased_inputs(user_node.target)
+        for i, a in enumerate(user_node.args):
+            if a is arg_node and (i in in_to_out_dups or i in aliased_inputs):
+                return True
+        return False
+
     def not_share_mem_with_others(node: Node):
-        # make sure the tensor doesn't have any alias to easy the algo and ensure safety
-        # TODO: consider more complex situations, and refer to the alias check in reinplacer
-        no_other_alias = not any((is_view_node(user) or is_inplaced_node(user)) for user in node.users)
+        # Ensure the tensor neither originates from an alias/mutation nor has any
+        # aliasing/mutating user (including mutable custom ops and partition aliases).
+        no_other_alias = not any(
+            (is_view_node(u) or is_inplaced_node(u) or user_exposes_arg_as_alias(u, node))
+            for u in node.users
+        )
         not_an_alias = not (is_view_node(node) or is_inplaced_node(node) or is_shared_with_partition_input(node))
         return no_other_alias and not_an_alias
 
@@ -2055,28 +2129,39 @@ def pass_detect_reusable_inputs_for_partition(ctx: OptimizerContext):
             graph_inputs.append(node)
 
         user_to_last_used_args[node] = []
-        map_arg(node.args, lambda arg: register_last_uses(arg, node))
+        map_arg((node.args, node.kwargs), lambda arg: register_last_uses(arg, node))
 
     for user, last_used_args in user_to_last_used_args.items():
         if user.op != "call_module":
             continue
 
+        submod = ctx.graph_module.get_submodule(user.target)
+        in_to_out_dups = submod.meta.get("in_to_out_dups", {})
+        aliased_inputs = get_partition_aliased_inputs(user.target)
+
         is_reusables: list[bool] = []
-        for arg in user.args:
+        hard_safes: list[bool] = []
+        for idx, arg in enumerate(user.args):
             is_last_use = arg in last_used_args
             not_graph_input = arg not in graph_inputs
-            no_share_mem = not_share_mem_with_others(arg)
-            not_frozen = not is_frozen(arg)
+            not_dup_arg = sum(1 for a in user.args if a is arg) == 1
+            not_returned_dup = idx not in in_to_out_dups and idx not in aliased_inputs
+            no_share_mem = not_share_mem_with_others(arg) if isinstance(arg, Node) else False
+            not_frozen = not is_frozen(arg) if isinstance(arg, Node) else False
 
-            reusable = is_last_use and not_graph_input and no_share_mem and not_frozen
+            hard_safe = not_dup_arg and not_returned_dup and no_share_mem and not_frozen
+            reusable = is_last_use and not_graph_input and hard_safe
             is_reusables.append(reusable)
-        submod = ctx.graph_module.get_submodule(user.target)
+            hard_safes.append(hard_safe)
         logger.debug(f"Partition {user.target} has reusable input information: {is_reusables}")
         # original value
         existing_reusables = submod.meta.get("bwd_inp_is_reusables", [False] * len(is_reusables))
         logger.debug(f"Partition {user.target} has existing reusable input information: {existing_reusables}")
-        # bitwise OR operation
-        updated_reusables = [e or new for e, new in zip(existing_reusables, is_reusables, strict=False)]
+        # Enforce aliasing/duplicate safety even when merging bwd_inp_is_reusables
+        updated_reusables = [
+            (e or new) and safe
+            for e, new, safe in zip(existing_reusables, is_reusables, hard_safes, strict=False)
+        ]
         submod.meta["is_reusables"] = updated_reusables
         if "bwd_inp_is_reusables" in submod.meta:
             del submod.meta["bwd_inp_is_reusables"]
@@ -2517,6 +2602,48 @@ def pass_detect_partition_in_to_out_duplicates(ctx: OptimizerContext):
         in_nodes = [node for node in graph_module.graph.nodes if node.op == "placeholder"]
 
         in_to_out_dups = {}
+        def _same_tensor_layout(node_a: Node, node_b: Node) -> bool:
+            val_a = node_a.meta.get("val", None)
+            val_b = node_b.meta.get("val", None)
+            if isinstance(val_a, torch.Tensor) and isinstance(val_b, torch.Tensor):
+                if val_a.dtype != val_b.dtype or len(val_a.shape) != len(val_b.shape):
+                    return False
+                if not all(
+                    statically_known_true(a == b) for a, b in zip(val_a.shape, val_b.shape, strict=False)
+                ):
+                    return False
+                if not all(
+                    statically_known_true(a == b) for a, b in zip(val_a.stride(), val_b.stride(), strict=False)
+                ):
+                    return False
+                if not statically_known_true(val_a.storage_offset() == val_b.storage_offset()):
+                    return False
+            return True
+
+        def is_inplace_return_of(user_node: Node, current: Node) -> bool:
+            if user_node.op != "call_function":
+                return False
+            schema = getattr(user_node.target, "_schema", None)
+            if schema is not None and getattr(schema, "is_mutable", False):
+                if len(schema.returns) == 1 and schema.returns[0].alias_info is not None:
+                    ret_set = schema.returns[0].alias_info.before_set
+                    for arg_idx, arg_schema in enumerate(schema.arguments):
+                        alias = arg_schema.alias_info
+                        if alias is not None and alias.is_write and (alias.before_set & ret_set):
+                            if (
+                                (arg_idx < len(user_node.args) and user_node.args[arg_idx] == current)
+                                or (arg_schema.name in user_node.kwargs and user_node.kwargs[arg_schema.name] == current)
+                            ):
+                                return _same_tensor_layout(user_node, current)
+            base = getattr(user_node.target, "__name__", "").split(".")[0]
+            return (
+                base.endswith("_")
+                and not base.endswith("__")
+                and len(user_node.args) > 0
+                and user_node.args[0] == current
+                and _same_tensor_layout(user_node, current)
+            )
+
         visited = set()
         for in_idx, in_node in enumerate(in_nodes):
             queue = [in_node]
@@ -2526,14 +2653,7 @@ def pass_detect_partition_in_to_out_duplicates(ctx: OptimizerContext):
                 for user_node in current.users:
                     if user_node in visited:
                         continue
-                    elif (
-                        user_node.op == "call_function"
-                        and user_node.target.__name__.split(".")[0].endswith("_")
-                        and not user_node.target.__name__.split(".")[0].endswith("__")
-                        and user_node.args[0] == current
-                    ):
-                        # inplace op, and current op is the mutable arg (we
-                        # assume mutable arg is always the arg0)
+                    elif is_inplace_return_of(user_node, current):
                         queue.append(user_node)
                     elif user_node.op == "output":
                         outs = list(user_node.args[0]) if type(user_node.args[0]) is tuple else [user_node.args[0]]
@@ -2802,17 +2922,21 @@ def pass_remove_unnecessary_bmm_view(ctx: OptimizerContext):
         permute_ops = {torch.ops.aten.permute.default}
         return node.target in permute_ops
 
-    def get_node_dim(node):
+    def get_node_shape(node):
+        val = node.meta.get("val", None)
+        if isinstance(val, torch.Tensor):
+            return list(val.shape)
         tensor_meta = node.meta.get("tensor_meta", None)
-        if tensor_meta:
-            return len(tensor_meta.shape)
-        else:
-            return None
+        if tensor_meta is not None:
+            return list(tensor_meta.shape)
+        return None
 
     graph_changed = False
 
     for node in ctx.graph_module.graph.nodes:
         if node.op == "call_function" and node.target == torch.ops.aten.bmm.default:
+            if len(node.users) != 1:
+                continue
             bmm_input_left, bmm_input_right = node.args
             bmm_output = list(node.users.keys())[0]
 
@@ -2821,36 +2945,65 @@ def pass_remove_unnecessary_bmm_view(ctx: OptimizerContext):
                     bmm_input_left.all_input_nodes + bmm_input_right.all_input_nodes + list(bmm_output.users.keys())
                 )
                 if all(map(is_permute_node, neighbor_nodes_for_view)):
-                    """
-                    here we are checking the view nodes `args` which appears before the bmm and view nodes `outputs` which appears after
-                    the bmm are `permute op` or not, if yes we simply skip this bmm node as this is unsafe.
-                    for example below fx graph should not be impacted for this pass:
-                    def forward(self, arg0_1: "bf16[1, 128, 108, 1, 108]", arg1_1: "bf16[1, 1, 1, 512, 108]"):
-                        permute_2: "bf16[128, 108, 108, 1, 1]" = torch.ops.aten.permute.default(arg0_1, [1, 2, 4, 0, 3]);  permute = None
-                        view: "bf16[1, 13824, 108]" = torch.ops.aten.view.default(permute_2, [1, 13824, 108]);  permute_2 = None
-                        permute_3: "bf16[108, 1, 512, 1, 1]" = torch.ops.aten.permute.default(arg1_1, [4, 0, 3, 1, 2]);  permute_1 = None
-                        view_1: "bf16[1, 108, 512]" = torch.ops.aten.view.default(permute_3, [1, 108, 512]);  permute_3 = None
-                        bmm: "bf16[1, 13824, 512]" = torch.ops.aten.bmm.default(view, view_1);  view = view_1 = None
-                        view_2: "bf16[128, 108, 1, 1, 512]" = torch.ops.aten.view.default(bmm, [128, 108, 1, 1, 512]);  bmm = None
-                        permute_4: "bf16[1, 128, 108, 512, 1]" = torch.ops.aten.permute.default(view_2, [3, 0, 1, 4, 2]);  view_2 = None
-                        return (permute_4,)
-                    """
                     continue
 
-                left_dim = get_node_dim(bmm_input_left.args[0])
-                right_dim = get_node_dim(bmm_input_right.args[0])
+                left_orig_shape = get_node_shape(bmm_input_left.args[0])
+                right_orig_shape = get_node_shape(bmm_input_right.args[0])
+                left_view_shape = get_node_shape(bmm_input_left)
+                right_view_shape = get_node_shape(bmm_input_right)
+                out_view_shape = get_node_shape(bmm_output)
 
-                if left_dim in {4, 5} and left_dim == right_dim:
+                if (
+                    left_orig_shape is None
+                    or right_orig_shape is None
+                    or left_view_shape is None
+                    or right_view_shape is None
+                    or out_view_shape is None
+                ):
+                    continue
+
+                # Only fold when both inputs are 4D/5D with identical leading batch dims,
+                # the input views only flatten those batch dims (preserving M, K, N), and
+                # bmm_output restores that exact 4D/5D batched matmul output shape.
+                # Skipping mismatched shapes prevents MulMeta / downstream rank mismatches
+                # when bmm_output reshapes across batch and head dims (e.g. [ct, H, D]).
+                def shapes_equal(s1, s2):
+                    return len(s1) == len(s2) and all(
+                        statically_known_true(a == b) for a, b in zip(s1, s2, strict=False)
+                    )
+
+                if (
+                    len(left_orig_shape) not in {4, 5}
+                    or len(left_orig_shape) != len(right_orig_shape)
+                    or len(left_view_shape) != 3
+                    or len(right_view_shape) != 3
+                ):
+                    continue
+
+                expected_out_shape = [*left_orig_shape[:-2], left_orig_shape[-2], right_orig_shape[-1]]
+                if (
+                    shapes_equal(left_orig_shape[:-2], right_orig_shape[:-2])
+                    and statically_known_true(math.prod(left_orig_shape[:-2]) == left_view_shape[0])
+                    and statically_known_true(math.prod(right_orig_shape[:-2]) == right_view_shape[0])
+                    and shapes_equal(left_orig_shape[-2:], left_view_shape[-2:])
+                    and shapes_equal(right_orig_shape[-2:], right_view_shape[-2:])
+                    and shapes_equal(out_view_shape, expected_out_shape)
+                ):
                     node.replace_input_with(bmm_input_left, bmm_input_left.args[0])
                     node.replace_input_with(bmm_input_right, bmm_input_right.args[0])
 
                     for bmm_output_user in list(bmm_output.users.keys()):
                         bmm_output_user.replace_input_with(bmm_output, node)
 
+                    if "val" in bmm_output.meta:
+                        node.meta["val"] = bmm_output.meta["val"]
+                    if "tensor_meta" in bmm_output.meta:
+                        node.meta["tensor_meta"] = bmm_output.meta["tensor_meta"]
                     if "output_shapes" in node.meta:
                         node.meta["output_shapes"] = bmm_output.meta.get("output_shapes", None)
                         node.meta["output_strides"] = bmm_output.meta.get("output_strides", None)
-                        fill_propagated_tensor_metadata_jitfork(node)
+                        if "val" not in bmm_output.meta:
+                            fill_propagated_tensor_metadata_jitfork(node)
                     else:
                         logger.warn("There is no 'output_shapes' for bmm nodes")
 

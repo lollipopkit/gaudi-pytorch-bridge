@@ -54,19 +54,20 @@ def clean_json(path):
 
 
 def register_habana_activity_profiler():
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
     from typing import Any
 
     original_activity = torch.profiler.ProfilerActivity
 
     class habana_autograd_profile_wrapper(torch.autograd.profiler.profile):
-        def export_chrome_trace(self, path):
-            super().export_chrome_trace(path)
+        def export_chrome_trace(self, path, *args, **kwargs):
+            res = super().export_chrome_trace(path, *args, **kwargs)
             # W/A for issue https://github.com/pytorch/pytorch/issues/146900
             # Should be removed once the issue is fixed.
             if getattr(self, "with_stack", False):
                 clean_json(path)
             hpu_profiler._export_logs(path)
+            return res
 
     class habana_profile_wrapper(torch.profiler.profile):
         def __init__(
@@ -74,17 +75,7 @@ def register_habana_activity_profiler():
             *,
             activities: Iterable[torch.profiler.ProfilerActivity] | None = None,
             debug_activities: Iterable[DebugActivity] | None = None,
-            schedule: Callable[[int], torch.profiler.ProfilerAction] | None = None,
-            on_trace_ready: Callable[..., Any] | None = None,
-            record_shapes: bool = False,
-            profile_memory: bool = False,
-            with_stack: bool = False,
-            with_flops: bool = False,
-            with_modules: bool = False,
-            experimental_config: torch._C._profiler._ExperimentalConfig | None = None,
-            execution_trace_observer: torch.profiler.ExecutionTraceObserver | None = None,
-            acc_events: bool | None = None,
-            use_cuda: bool | None = None,
+            **kwargs: Any,
         ):
             activities = (
                 (torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.HPU)
@@ -97,22 +88,10 @@ def register_habana_activity_profiler():
             if debug_activities is not None and DebugActivity.SYNAPSE_FUNCTION_CALLS in debug_activities:
                 logger.warning("DebugActivity.SYNAPSE_FUNCTION_CALLS is no longer supported in bridge")
             mandatory_events = self._get_mandatory_events()
+            profile_memory = bool(kwargs.get("profile_memory", False))
             hpu_profiler._setup_activity_profiler_sources(bridge_profile, profile_memory, mandatory_events)
 
-            super().__init__(
-                activities=activities,
-                schedule=schedule,
-                on_trace_ready=on_trace_ready,
-                record_shapes=record_shapes,
-                profile_memory=profile_memory,
-                with_stack=with_stack,
-                with_flops=with_flops,
-                with_modules=with_modules,
-                experimental_config=experimental_config,
-                execution_trace_observer=execution_trace_observer,
-                acc_events=acc_events,
-                use_cuda=use_cuda,
-            )
+            super().__init__(activities=activities, **kwargs)
 
         def _exchange_activity(self, activity):
             if activity == torch.profiler.ProfilerActivity.CPU:
@@ -163,7 +142,7 @@ def register_habana_activity_profiler():
 
 
 def register_habana_light_activity_profiler():
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
     from typing import Any
 
     class _ProxyProfilerResult:
@@ -192,49 +171,26 @@ def register_habana_light_activity_profiler():
             return getattr(self._real, name)
 
     class habana_autograd_profile_wrapper(torch.autograd.profiler.profile):
-        def export_chrome_trace(self, path):
-            super().export_chrome_trace(path)
+        def export_chrome_trace(self, path, *args, **kwargs):
+            res = super().export_chrome_trace(path, *args, **kwargs)
             # W/A for issue https://github.com/pytorch/pytorch/issues/146900
             # Should be removed once the issue is fixed.
             if getattr(self, "with_stack", False):
                 clean_json(path)
             hpu_profiler._export_logs(path)
+            return res
 
     class habana_profile_light_wrapper(torch.profiler.profile):
         def __init__(
             self,
             *,
-            activities: Iterable[torch.profiler.ProfilerActivity] | None = None,
             debug_activities: Iterable[DebugActivity] | None = None,
-            schedule: Callable[[int], torch.profiler.ProfilerAction] | None = None,
-            on_trace_ready: Callable[..., Any] | None = None,
-            record_shapes: bool = False,
-            profile_memory: bool = False,
-            with_stack: bool = False,
-            with_flops: bool = False,
-            with_modules: bool = False,
-            experimental_config: torch._C._profiler._ExperimentalConfig | None = None,
-            execution_trace_observer: torch.profiler.ExecutionTraceObserver | None = None,
-            acc_events: bool | None = None,
-            use_cuda: bool | None = None,
+            **kwargs: Any,
         ):
             bridge_profile = debug_activities is not None and DebugActivity.BRIDGE_FUNCTION_CALLS in debug_activities
             hpu_profiler._setup_habana_profiler_configs(bridge_profile)
 
-            super().__init__(
-                activities=activities,
-                schedule=schedule,
-                on_trace_ready=on_trace_ready,
-                record_shapes=record_shapes,
-                profile_memory=profile_memory,
-                with_stack=with_stack,
-                with_flops=with_flops,
-                with_modules=with_modules,
-                experimental_config=experimental_config,
-                execution_trace_observer=execution_trace_observer,
-                acc_events=acc_events,
-                use_cuda=use_cuda,
-            )
+            super().__init__(**kwargs)
 
     torch.profiler.profile = habana_profile_light_wrapper
     torch.autograd.profiler.profile = habana_autograd_profile_wrapper

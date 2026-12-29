@@ -44,7 +44,7 @@ GC_KERNEL_PATH:
   default: ""
   constraints:
     type: filepath
-    value: is_file
+    value: is_file_list
 
 PT_HABANA_MEM_LOG_FILENAME:
   default: "habana_log.livealloc.log"
@@ -773,7 +773,7 @@ PT_TOWL_LOG_PHYSICAL:
 
 PT_HPU_ACC_THREAD_VERSION:
   type: int
-  default: 0
+  default: 1
   constraints:
     type: enum
     value: 0 | 1 | 2

@@ -834,6 +834,12 @@ class RegisterKernel {
     return user_custom_desc_[opname];
   }
 
+  bool has_user_custom_op(const std::string& op) {
+    c10::OperatorName opname = getOperatorName(op);
+    return user_custom_ops_.count(opname) > 0 ||
+        legacy_user_custom_ops.count(opname) > 0;
+  }
+
   HabanaOperatorPtr get(
       const synDeviceId device_id,
       const at::OperatorName& opname,

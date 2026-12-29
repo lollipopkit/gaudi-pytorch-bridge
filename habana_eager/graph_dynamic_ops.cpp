@@ -955,6 +955,91 @@ void ExpandOperatorDS::UpdateDynamicInputs(
   launch_shapes.patch_values.push_back(sizes);
 }
 
+namespace {
+
+std::string ExtractRangeDimExpr(const std::string& list_expr, size_t dim) {
+  std::string s = list_expr;
+  if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+    s = s.substr(1, s.size() - 2);
+  }
+  size_t cur_dim = 0;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= s.size(); ++i) {
+    if (i < s.size()) {
+      if (s[i] == '(' || s[i] == '[') {
+        ++depth;
+      } else if (s[i] == ')' || s[i] == ']') {
+        --depth;
+      }
+    }
+    if (i == s.size() || (s[i] == ',' && depth == 0)) {
+      if (cur_dim == dim) {
+        size_t l = start;
+        size_t r = i;
+        while (l < r && s[l] == ' ') {
+          ++l;
+        }
+        while (r > l && s[r - 1] == ' ') {
+          --r;
+        }
+        return s.substr(l, r - l);
+      }
+      ++cur_dim;
+      start = i + 1;
+    }
+  }
+  return "";
+}
+
+void UpdateSliceScatterDynamicInputs(
+    c10::SmallVectorImpl<habana_torch::jit::IValue*>& dtensor_list,
+    c10::SmallVectorImpl<habana::graph::SymIntData>& scalar_list,
+    [[maybe_unused]] c10::SmallVectorImpl<std::vector<int64_t>>& tensor_list,
+    c10::SmallVectorImpl<std::vector<std::pair<int64_t, int64_t>>>& mixed_list,
+    std::vector<c10::IValue>& orig_stack,
+    LaunchDynamicShapes& launch_shapes) {
+  HABANA_ASSERT(
+      dtensor_list.size() == 2 && scalar_list.size() == 2,
+      "SliceScatterOperatorDS expects 2 shape tensors (step, start)");
+
+  // Patch step shape tensor with standard logic.
+  auto step_dtensor = dtensor_list[0]->toTensor();
+  UpdateShapeTensorSize(
+      step_dtensor, scalar_list[0].values, orig_stack, launch_shapes);
+
+  // Patch start shape tensor, dynamically re-wrapping negative start against
+  // the current runtime self tensor dimension when mixed metadata is present.
+  auto start_dtensor = dtensor_list[1]->toTensor();
+  if (mixed_list.size() > 1 && mixed_list[1].size() >= 2) {
+    const auto self_stack_idx = static_cast<size_t>(mixed_list[1][0].first);
+    const auto dim_value = static_cast<size_t>(mixed_list[1][0].second);
+    const int64_t raw_start_idx = mixed_list[1][1].first;
+    const int64_t raw_start_const = mixed_list[1][1].second;
+
+    const int64_t self_dim =
+        orig_stack[self_stack_idx].toTensor().sizes()[dim_value];
+    int64_t start_val = (raw_start_idx == LONG_MAX || raw_start_idx < 0)
+        ? raw_start_const
+        : GetSymintValue(orig_stack, static_cast<size_t>(raw_start_idx));
+    if (start_val < 0) {
+      start_val += self_dim;
+    }
+    start_val = std::clamp<int64_t>(start_val, 0, self_dim);
+
+    std::vector<int64_t> new_shape(
+        start_dtensor.sizes().begin(), start_dtensor.sizes().end());
+    new_shape[dim_value] = start_val;
+    launch_shapes.ds_tensors.push_back(start_dtensor);
+    launch_shapes.patch_values.emplace_back(std::move(new_shape));
+  } else {
+    UpdateShapeTensorSize(
+        start_dtensor, scalar_list[1].values, orig_stack, launch_shapes);
+  }
+}
+
+} // namespace
+
 // Dynamic shape (DS) support for slice_scatter using shape tensor
 // Use hpu::slice_scatter_ds op for supporting slice_scatter DS
 // hpu::slice_scatter_ds is same as hpu::slice_insert_ds
@@ -1001,7 +1086,7 @@ bool SliceScatterOperatorDS::ReplaceWithDynamicHPUOp(
   GetValueAndScalarIndexFromInput(
       start, org_stack, org_stack_index_map, start_value, start_idx);
   auto start_expr =
-      GetRangeInfoExprFromInput(step, org_stack_index_map, m_range_infos);
+      GetRangeInfoExprFromInput(start, org_stack_index_map, m_range_infos);
   PT_EAGER_DEBUG("ST start data:", start_value);
 
   int64_t dim_idx = LONG_MAX;
@@ -1014,10 +1099,37 @@ bool SliceScatterOperatorDS::ReplaceWithDynamicHPUOp(
   const auto dim_value = static_cast<size_t>(at::maybe_wrap_dim(
       dim_value_unwrapped, static_cast<int64_t>(self_sizes.size())));
 
-  // Handle negative dimension for start parameter
+  // Handle negative start dynamically against self's runtime dimension size.
+  std::vector<std::pair<int64_t, int64_t>> start_mixed_indexes;
   if (start_value < 0) {
-    start_value = at::maybe_wrap_dim(start_value, self_sizes[dim_value]);
+    auto* self_val = aten_slice_scatter_node->input(0);
+    auto self_it = org_stack_index_map.find(self_val->debugName());
+    if (self_it == org_stack_index_map.end()) {
+      return false;
+    }
+    const int64_t self_stack_idx = self_it->second;
+    const int64_t raw_start_idx = start_idx;
+    const int64_t raw_start_val = start_value;
+
+    start_mixed_indexes.emplace_back(
+        self_stack_idx, static_cast<int64_t>(dim_value));
+    start_mixed_indexes.emplace_back(raw_start_idx, raw_start_val);
+
+    int64_t wrapped = raw_start_val + self_sizes[dim_value];
+    start_value = std::clamp<int64_t>(wrapped, 0, self_sizes[dim_value]);
     start_idx = LONG_MAX;
+
+    std::string self_dim_expr;
+    if (static_cast<size_t>(self_stack_idx) < m_range_infos->size()) {
+      self_dim_expr = ExtractRangeDimExpr(
+          m_range_infos->at(static_cast<size_t>(self_stack_idx)).expr,
+          dim_value);
+    }
+    if (!self_dim_expr.empty()) {
+      start_expr = "(" + self_dim_expr + ") + (" + start_expr + ")";
+    } else {
+      start_expr = std::to_string(start_value);
+    }
   }
 
   // slice_insert_ds requires start and step values for all dimensions
@@ -1053,25 +1165,33 @@ bool SliceScatterOperatorDS::ReplaceWithDynamicHPUOp(
   const std::vector<long>& step_idx_final = step_idx_final_v1;
 
   // Step2: Create shape tensor and insert to graph inputs.
+  std::vector<std::string> step_expr_vec(self_sizes.size(), "1");
+  std::vector<std::string> start_expr_vec(self_sizes.size(), "0");
+  step_expr_vec[dim_value] = step_expr;
+  start_expr_vec[dim_value] = start_expr;
+
   auto step_st_name = GetDynamicTensorName(step->debugName(), SHAPE_TENSOR);
   int64_t step_index = CreateSTAndInsertToDSStack(
       step_value_final, step_idx_final, {}, {}, m_dmeta);
   auto* step_st_tensor = graph->addInput(step_st_name);
   m_range_infos->emplace_back(
       habana_helpers::RangeInfo(
-          {}, {}, GetExprFromString({step_expr}), "INVALID", -1));
+          {}, {}, GetExprFromString(step_expr_vec), "INVALID", -1));
 
   auto start_st_name = GetDynamicTensorName(start->debugName(), SHAPE_TENSOR);
   int64_t start_index = CreateSTAndInsertToDSStack(
-      start_value_final, start_idx_final, {}, {}, m_dmeta);
+      start_value_final, start_idx_final, {}, start_mixed_indexes, m_dmeta);
   auto* start_st_tensor = graph->addInput(start_st_name);
   m_range_infos->emplace_back(
       habana_helpers::RangeInfo(
-          {}, {}, GetExprFromString({start_expr}), "INVALID", -1));
+          {}, {}, GetExprFromString(start_expr_vec), "INVALID", -1));
 
   // Step3: Register patching function and tensor lists
   std::vector<int64_t> dtensor_indexes{step_index, start_index};
-  InputPatchPair patch_info(&DynamicOp::UpdateDynamicInputs, dtensor_indexes);
+  InputPatchPair patch_info(
+      start_mixed_indexes.empty() ? &DynamicOp::UpdateDynamicInputs
+                                  : &UpdateSliceScatterDynamicInputs,
+      dtensor_indexes);
   m_dmeta->ds_input_patching_list.push_back(patch_info);
 
   // Step4: Create hpu::slice_scatter node and insert to the graph

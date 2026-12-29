@@ -204,7 +204,8 @@ void GraphExec::LaunchRecipeTask(
     GraphExec* gexec,
     torch::jit::Stack&& inputs,
     std::vector<at::Tensor>&& outputs,
-    InputSymbolMap&& in_symbol_value_map) {
+    InputSymbolMap&& in_symbol_value_map,
+    c10::hpu::HPUStream stream) {
   PT_EAGER_TRACE_WITH_NAME(gexec->m_graph_name);
   auto lowering_queue_length =
       HPUDeviceContext::lowering_thread().get_active_task_count();
@@ -237,7 +238,7 @@ void GraphExec::LaunchRecipeTask(
       lowering_queue_length);
 
   PatchDynamicTensors(launch_shapes);
-  gexec->LaunchRecipe(std::move(inputs), outputs, in_symbol_value_map);
+  gexec->LaunchRecipe(std::move(inputs), stream, outputs, in_symbol_value_map);
 }
 
 void GraphExec::OptimizeGraph(torch::jit::Stack& backend_inputs) {
@@ -811,14 +812,18 @@ torch::jit::Stack GraphExec::launch(
   // UpdateSeedTensors has to run before passes
   UpdateSeedTensors(backend_inputs);
 
+  const auto current_stream = c10::hpu::getCurrentHPUStream();
+
   if (m_is_pipeline_supported) {
-    // Check if condition needed specific to dynamic
+    // Capture caller thread's current HPU stream before dispatching onto the
+    // lowering thread (whose thread_local stream defaults to stream 0).
     habana::eager::ScheduleWorkAndUpdateLoweringThreadHandle(
         LaunchRecipeTask,
         this,
         std::move(backend_inputs),
         std::move(backend_outputs),
-        std::move(in_symbol_value_map));
+        std::move(in_symbol_value_map),
+        current_stream);
     return {};
   }
 
@@ -846,7 +851,10 @@ torch::jit::Stack GraphExec::launch(
   PatchDynamicTensors(launch_shapes);
 
   torch::jit::Stack ret_stack = LaunchRecipe(
-      std::move(backend_inputs), maybe_backend_outputs, in_symbol_value_map);
+      std::move(backend_inputs),
+      current_stream,
+      maybe_backend_outputs,
+      in_symbol_value_map);
   return habana::eager::convert_ivalues_to_backend_tensors(ret_stack);
 }
 
@@ -856,6 +864,7 @@ void GraphExec::ResetSeed() {
 
 torch::jit::Stack GraphExec::LaunchRecipe(
     torch::jit::Stack stack,
+    c10::hpu::HPUStream stream,
     std::optional<std::vector<at::Tensor>> maybe_outputs,
     InputSymbolMap in_symbol_value_map) {
   // Important - this function is meant to be run on lowering thread.
@@ -873,8 +882,6 @@ torch::jit::Stack GraphExec::LaunchRecipe(
     }
     maybe_outputs = reordered_outputs;
   }
-
-  const c10::hpu::HPUStream& stream{c10::hpu::getCurrentHPUStream()};
 
   at::ArrayRef<habana_torch::jit::IValue> input_refs =
       torch::jit::last(stack, m_graph->inputs().size());

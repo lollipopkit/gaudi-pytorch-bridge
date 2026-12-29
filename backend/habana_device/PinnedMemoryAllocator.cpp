@@ -19,9 +19,15 @@
 namespace habana {
 synDeviceId PinnedMemoryAllocator::allocator_active_device_id = -1;
 
+at::HostAllocator* PinnedMemoryAllocator_get_host() {
+  // Intentionally leaked: registered globally in libtorch_cpu without an
+  // unregister hook, so it must survive static teardown order during exit.
+  static auto* pin_memory_allocator = new PinnedMemoryAllocator();
+  return pin_memory_allocator;
+}
+
 at::Allocator* PinnedMemoryAllocator_get() {
-  static PinnedMemoryAllocator pin_memory_allocator;
-  return &pin_memory_allocator;
+  return PinnedMemoryAllocator_get_host();
 }
 
 bool PinnedMemoryAllocator_is_pinned(const void* ptr) {
@@ -44,6 +50,9 @@ void PinnedMemoryAllocator::deleter(void* ptr) {
 at::DataPtr PinnedMemoryAllocator::allocate(size_t size) {
   void* ptr = nullptr;
   if (size != 0) {
+    if (!HPUDeviceContext::is_device_acquired()) {
+      HPUDeviceContext::get_or_create_aten_device();
+    }
     auto& device = HPUDeviceContext::get_device();
     auto status = device.get_host_memory().malloc(&ptr, size);
     TORCH_HABANA_CHECK(
@@ -67,4 +76,30 @@ void PinnedMemoryAllocator::copy_data(
   TORCH_CHECK_NOT_IMPLEMENTED(
       false, "Not implemented for PinnedMemoryAllocator");
 }
+
+bool PinnedMemoryAllocator::record_event(
+    [[maybe_unused]] void* ptr,
+    [[maybe_unused]] void* ctx,
+    [[maybe_unused]] c10::Stream stream) {
+  return false;
+}
+
+void PinnedMemoryAllocator::empty_cache() {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return;
+  }
+  HPUDeviceContext::get_device().get_host_memory().empty_cache();
+}
+
+at::HostStats PinnedMemoryAllocator::get_stats() {
+  return at::HostStats{};
+}
+
+void PinnedMemoryAllocator::reset_accumulated_stats() {}
+
+void PinnedMemoryAllocator::reset_peak_stats() {}
 } // namespace habana
+
+// NOLINTBEGIN(cert-err58-cpp)
+REGISTER_HOST_ALLOCATOR(at::kHPU, habana::PinnedMemoryAllocator_get_host())
+// NOLINTEND(cert-err58-cpp)

@@ -277,6 +277,9 @@ bool ProcessGroupHCCL::WorkHCCL::wait(
 }
 
 void ProcessGroupHCCL::WorkHCCL::synchronize() {
+  if (GET_ENV_FLAG_NEW(PT_HPU_LAZY_MODE) == 0) {
+    habana::HPUDeviceContext::join_pipeline_threads();
+  }
   for (size_t i = 0; i < outputs_.size(); ++i) {
     auto device_context_sp = deviceCtxts_[i].lock();
     HABANA_ASSERT(

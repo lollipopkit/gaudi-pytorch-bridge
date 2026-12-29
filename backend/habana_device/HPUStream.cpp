@@ -20,6 +20,7 @@
 #include "backend/habana_device/HPUGuardImpl.h"
 #include "backend/habana_device/HPUStream.h"
 #include "backend/habana_device/hpu_cached_devices.h"
+#include "backend/habana_device/hpu_pipeline_enqueue.h"
 #include "habana_lazy/hpu_lazy_tensors.h"
 #include "habana_lazy/lazy_executor.h"
 
@@ -220,16 +221,43 @@ void setCurrentHPUStream(HPUStream stream) {
     if (GET_ENV_FLAG_NEW(PT_HPU_LAZY_MODE) == 1) {
       habana_lazy::HbLazyTensor::StepMarkerBind();
     } else if (GET_ENV_FLAG_NEW(PT_HPU_LAZY_MODE) == 0) {
-      joinEagerThreadsCB();
+      const auto prev_stream =
+          static_cast<synapse_helpers::hpuStream_t>(*current_streams);
+      const auto next_stream =
+          static_cast<synapse_helpers::hpuStream_t>(stream.id());
+      if (GET_ENV_FLAG_NEW(PT_HPU_EAGER_PIPELINE_ENABLE)) {
+        // Every pipelined op/graph captures its HPUStream on the caller thread
+        // and submits through the strict FIFO lowering -> execute pipeline.
+        // Switching away from default stream (0) only needs an async FIFO event
+        // barrier enqueued on lowering -> execute; switching from non-default
+        // streams needs no barrier or host pipeline drain at all.
+        if (prev_stream == 0) {
+          habana::HPUDeviceContext::enqueue_pipeline_execute(
+              [prev_stream, next_stream]() {
+                if (!habana::HPUDeviceContext::is_device_acquired()) {
+                  return;
+                }
+                auto& device = habana::HPUDeviceContext::get_device();
+                synapse_helpers::hpuEvent_t id = device.create_event(false);
+                device.record_event(id, prev_stream);
+                device.wait_event(id, next_stream);
+                device.delete_event(id, false);
+              });
+        }
+      } else {
+        joinEagerThreadsCB();
 
-      if (*current_streams == 0) {
-        auto& device = habana::HPUDeviceContext::get_device();
-        synapse_helpers::hpuEvent_t id = device.create_event(false);
-        device.record_event(
-            id, static_cast<synapse_helpers::hpuStream_t>(*current_streams));
-        device.wait_event(
-            id, static_cast<synapse_helpers::hpuStream_t>(stream.id()));
-        device.delete_event(id, false);
+        if (prev_stream == 0) {
+          if (!habana::HPUDeviceContext::is_device_acquired()) {
+            *current_streams = stream.id();
+            return;
+          }
+          auto& device = habana::HPUDeviceContext::get_device();
+          synapse_helpers::hpuEvent_t id = device.create_event(false);
+          device.record_event(id, prev_stream);
+          device.wait_event(id, next_stream);
+          device.delete_event(id, false);
+        }
       }
     }
     PT_DEVICE_DEBUG(

@@ -36,6 +36,7 @@ class host_memory {
   synStatus free(void* ptr);
   synStatus uncached_malloc(void** ptr, size_t size);
   synStatus uncached_free(void* ptr);
+  void empty_cache();
   void dropCache();
   bool is_host_memory(void* ptr);
 

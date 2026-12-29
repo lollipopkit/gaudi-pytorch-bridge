@@ -693,29 +693,24 @@ void SliceInsertOperator::UpdateMaxPassSliceInputs(
     std::vector<int64_t>& step,
     std::vector<int64_t>& start,
     std::vector<int64_t>& min,
-    std::vector<int64_t>& max) {
+    [[maybe_unused]] std::vector<int64_t>& max) {
   for (uint64_t i = 0; i < inp_shape.size(); i++) {
     out_shape[i] = out_shape[i] < inp_shape[i] ? out_shape[i] : inp_shape[i];
-    // output = slice to be inserted
-    // (end - start)/step = output
-    // Assuming end max is input
-    // (input - start)/step = output
-    // input - start = output * step
-    // start = input - output * step
-
-    // start shape tensor is updated, so change the buckets as well if
-    // start is there in bucket
-    if (out_shape[i] != 0) {
-      auto old_start = start[i] * step[i];
-      start[i] = inp_shape[i] - (out_shape[i] * step[i]);
-      if (old_start != start[i]) {
-        // If the calculated value is less than current value, keep the
-        // current value.
-        HABANA_ASSERT(min.size() == max.size());
-        if (!min.empty() && (min[i] != max[i]) && old_start == 0) {
-          auto curr_val = max[i] /
-              habana_helpers::DynamicBucketInfo::default_max_multiplier_;
-          start[i] = std::max(start[i], curr_val);
+    // Keep start/out_shape max within the valid slice_insert domain
+    // ((out - 1) * step + 1 + start <= inp) without shrinking below min.
+    if (out_shape[i] != 0 && step[i] > 0) {
+      const int64_t end_val =
+          (out_shape[i] * step[i]) + 1 - step[i] + start[i];
+      if (end_val > inp_shape[i]) {
+        const int64_t max_valid_start =
+            inp_shape[i] - ((out_shape[i] * step[i]) + 1 - step[i]);
+        const int64_t min_start =
+            (!min.empty() && i < min.size()) ? min[i] : 0;
+        start[i] = std::max(max_valid_start, min_start);
+        if ((out_shape[i] * step[i]) + 1 - step[i] + start[i] > inp_shape[i] &&
+            inp_shape[i] > start[i]) {
+          out_shape[i] =
+              std::max<int64_t>(1, (inp_shape[i] - start[i] - 1) / step[i] + 1);
         }
       }
     }

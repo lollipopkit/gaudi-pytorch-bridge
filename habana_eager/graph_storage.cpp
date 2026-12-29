@@ -65,7 +65,7 @@ torch::jit::Stack GraphStorage::launch_recipe(
     size_t recipe_id,
     torch::jit::Stack& inputs,
     std::vector<at::Tensor>& outputs,
-    std::string& parent_graph_name) {
+    const std::string& parent_graph_name) {
   PT_EAGER_TRACE;
   auto lowering_queue_length =
       HPUDeviceContext::lowering_thread().get_active_task_count();
@@ -75,14 +75,17 @@ torch::jit::Stack GraphStorage::launch_recipe(
   // However, since the recipe id is not available here, we maintain uniformity
   // by considering the name up to "_jit", resulting in a format like
   // graph_0009_fused_0_jit.
-  if (parent_graph_name.find("_fx") != std::string::npos) {
-    parent_graph_name =
-        parent_graph_name.replace(parent_graph_name.find("fx"), 2, "jit");
+  std::string normalized_name;
+  const std::string* event_name = &parent_graph_name;
+  if (auto pos = parent_graph_name.find("_fx"); pos != std::string::npos) {
+    normalized_name = parent_graph_name;
+    normalized_name.replace(pos + 1, 2, "jit");
+    event_name = &normalized_name;
   }
   LOP::emit_event_fast(
       true,
       "LaunchRecipeTask()",
-      parent_graph_name,
+      *event_name,
       LOP::PipelineStageID::PIPELINE_STAGE_LOWERING_ID,
       lowering_queue_length);
   PT_EAGER_DEBUG("Launching from recipe_group_id: ", recipe_id);

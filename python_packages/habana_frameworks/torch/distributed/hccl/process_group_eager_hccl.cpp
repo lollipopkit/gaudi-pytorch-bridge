@@ -272,6 +272,10 @@ void ProcessGroupEagerHCCL::WorkEager::synchronize() {
     return;
   }
 
+  if (GET_ENV_FLAG_NEW(PT_HPU_LAZY_MODE) == 0) {
+    habana::HPUDeviceContext::join_pipeline_threads();
+  }
+
   if (auto comm_sp = comm_.lock()) {
     for (size_t i = 0; i < outputs_.size(); ++i) {
       PT_DISTRIBUTED_DEBUG("WorkEager::synchronize()");

@@ -105,36 +105,30 @@ size_t hash64_file_content(const std::string& path_to_file) {
   }
 
   size_t hashRes{0};
-  if (fh != 0) {
-    struct stat sb;
-    if (fstat(fh, &sb) == -1) {
-      PT_HABHELPER_WARN("Failed to get stat of file: ", path_to_file);
+  struct stat sb;
+  if (fstat(fh, &sb) == -1) {
+    PT_HABHELPER_WARN("Failed to get stat of file: ", path_to_file);
+  } else if (sb.st_size > 0) {
+    const auto file_size = static_cast<size_t>(sb.st_size);
+    char* fileAddr =
+        (char*)mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fh, 0);
+    if (fileAddr == MAP_FAILED) {
+      PT_HABHELPER_WARN("Failed in mapping file: ", path_to_file);
     } else {
-      char* fileAddr = (char*)mmap(
-          nullptr,
-          static_cast<size_t>(sb.st_size),
-          PROT_READ,
-          MAP_PRIVATE,
-          fh,
-          0);
-      if (fileAddr == MAP_FAILED) {
-        PT_HABHELPER_WARN("Failed in mapping file: ", path_to_file);
-      } else {
-        size_t hashRes{0};
-        auto range = absl::MakeSpan(fileAddr, fileAddr + sb.st_size);
-        for (char c : range) {
-          hashRes =
-              c10::hash_combine(hashRes, c10::_hash_detail::simple_get_hash(c));
-        }
-        PT_HABHELPER_DEBUG(
-            "Calculated hash for file ",
-            path_to_file,
-            ", hash: ",
-            reinterpret_cast<void*>(hashRes));
+      auto range = absl::MakeSpan(fileAddr, fileAddr + file_size);
+      for (char c : range) {
+        hashRes =
+            c10::hash_combine(hashRes, c10::_hash_detail::simple_get_hash(c));
       }
+      munmap(fileAddr, file_size);
+      PT_HABHELPER_DEBUG(
+          "Calculated hash for file ",
+          path_to_file,
+          ", hash: ",
+          reinterpret_cast<void*>(hashRes));
     }
-    close(fh);
   }
+  close(fh);
   return hashRes;
 }
 
@@ -181,26 +175,20 @@ std::string CacheVersion::libs_env_hash() {
   if (IS_ENV_FLAG_DEFINED_NEW(GC_KERNEL_PATH)) { // NOLINT(misc-include-cleaner)
     std::string gc_kernel_path =
         GET_ENV_FLAG_NEW(GC_KERNEL_PATH); // NOLINT(misc-include-cleaner)
-    auto foundComma = gc_kernel_path.find(':');
-    if (foundComma != std::string::npos) {
-      // GC_KERNEL_PATH can be a list of paths to libs, comma separated, need to
-      // hash them all
-      do {
-        using difference_type = decltype(gc_kernel_path)::difference_type;
-        std::string path(
-            gc_kernel_path.begin(),
-            gc_kernel_path.begin() + static_cast<difference_type>(foundComma));
+    size_t start = 0;
+    while (start <= gc_kernel_path.size()) {
+      size_t delim = gc_kernel_path.find(':', start);
+      std::string path = (delim == std::string::npos)
+          ? gc_kernel_path.substr(start)
+          : gc_kernel_path.substr(start, delim - start);
+      if (!path.empty()) {
         hash = at::hash_combine(hash, hash64_file_content(path));
-        gc_kernel_path = std::string(
-            gc_kernel_path.begin() + static_cast<difference_type>(foundComma) +
-                1,
-            gc_kernel_path.end());
-        foundComma = gc_kernel_path.find(',');
-      } while (foundComma != std::string::npos);
+      }
+      if (delim == std::string::npos) {
+        break;
+      }
+      start = delim + 1;
     }
-    // if it's a list do/while gets all the paths but the last one, else it's a
-    // single path
-    hash = at::hash_combine(hash, hash64_file_content(gc_kernel_path));
   }
   PT_HABHELPER_DEBUG(
       "Combined hash for all important libs: ", reinterpret_cast<void*>(hash));

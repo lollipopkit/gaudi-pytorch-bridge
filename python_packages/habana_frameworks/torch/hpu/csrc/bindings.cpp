@@ -28,6 +28,7 @@
 #include "backend/habana_device/HPUGraph.h"
 #include "backend/habana_device/HPUGuardImpl.h"
 #include "backend/habana_device/hpu_cached_devices.h"
+#include "backend/habana_operator.h"
 #include "backend/helpers/dynamic_shape_info.h"
 #include "backend/helpers/runtime_config.h"
 #include "backend/synapse_helpers/stream.h"
@@ -369,9 +370,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             static_cast<c10::DeviceIndex>(device_index),
             static_cast<c10::DeviceType>(device_type));
 
-        habana::HPUDeviceAllocator::recordStream(
+        habana::HPUDeviceAllocator::recordStreamHPU(
             tensor.storage().data_ptr(), stream);
       });
+  m.def("is_user_custom_op", [](const std::string& op_name) {
+    return habana::KernelRegistry().has_user_custom_op(op_name);
+  });
   m.def(
       "enable_const_section_serialization",
       [](const char* path, bool clear_path, bool use_compression) {

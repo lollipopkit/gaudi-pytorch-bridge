@@ -386,10 +386,39 @@ bool check_file_path(
     return constraints.substr(start, end - start);
   };
   // Parse constraint details
-  bool is_file = has_flag("is_file");
+  bool is_file_list = has_flag("is_file_list");
+  bool is_file = !is_file_list && has_flag("is_file");
   bool is_dir = has_flag("is_dir");
   bool is_create =
       get_value("is_create").value_or(CONSTRAINTS_FALSE) == CONSTRAINTS_TRUE;
+
+  if (is_file_list) {
+    size_t start = 0;
+    bool has_valid_entry = false;
+    while (start <= path.size()) {
+      size_t delim = path.find(':', start);
+      std::string entry = (delim == std::string::npos)
+          ? path.substr(start)
+          : path.substr(start, delim - start);
+      if (!entry.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(entry, ec) || ec) {
+          error_msg = "Path is not a regular file: " + entry;
+          return false;
+        }
+        has_valid_entry = true;
+      }
+      if (delim == std::string::npos) {
+        break;
+      }
+      start = delim + 1;
+    }
+    if (!has_valid_entry) {
+      error_msg = "Path list contains no valid file entries: " + path;
+      return false;
+    }
+    return true;
+  }
 
   if (is_file) {
     if (!std::filesystem::is_regular_file(path)) {

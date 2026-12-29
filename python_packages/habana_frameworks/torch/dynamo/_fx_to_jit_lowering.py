@@ -322,6 +322,8 @@ class FxToJitLowering(torch.fx.Interpreter):
 
             if fx_node.stack_trace:
                 parsed_st = _parse_stack_trace(fx_node.stack_trace)
+                if parsed_st is None:
+                    return None
                 filename = Path(parsed_st.file).name
                 stack_trace = f"File: {filename}:{parsed_st.lineno} in {parsed_st.name}, code: {parsed_st.code}"
                 return stack_trace

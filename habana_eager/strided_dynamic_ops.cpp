@@ -63,6 +63,19 @@ bool ViewOperatorDS::ReplaceWithDynamicHPUOp(
       st_size,
       scalar_indexes);
 
+  // Mark any negative constant dims (e.g. -1 in reshape/view) in scalar_indexes
+  // so UpdateDynamicInputs defers them cleanly to ResolveNegativeSizes instead of
+  // reusing stale concrete sizes from the first compilation call.
+  auto has_neg_size = false;
+  for (size_t i = 0; i < st_size.size(); ++i) {
+    if (st_size[i] < 0) {
+      has_neg_size = true;
+      if (i < scalar_indexes.size() && scalar_indexes[i] == LONG_MAX) {
+        scalar_indexes[i] = st_size[i];
+      }
+    }
+  }
+
   // Use actual reshape sizes and avoid sizes with dims "-1"
   auto out_tensors = getOutputTensers(aten_view_node, value_ivalue_map);
   auto inferred_st_sizes = out_tensors[0].sizes().vec();
@@ -82,14 +95,6 @@ bool ViewOperatorDS::ReplaceWithDynamicHPUOp(
   } else {
     PT_DYNAMIC_SHAPE_WARN(
         "ERROR: Not adding ST ranges output_shapes attribute null");
-  }
-  // find if view has negative dims
-  auto has_neg_size = false;
-  for (auto val : st_size) {
-    if (val < 0) {
-      has_neg_size = true;
-      break;
-    }
   }
 
   // Step3: Create hpu::view node and insert to the graph
@@ -115,7 +120,8 @@ bool ViewOperatorDS::ReplaceWithDynamicHPUOp(
 
   // Step4: Register patching function and tensor lists
   std::vector<int64_t> dtensor_indexes{stack_index};
-  InputPatchPair patch_info(&DynamicOp::UpdateDynamicInputs, dtensor_indexes);
+  InputPatchPair patch_info(
+      &ViewOperatorDS::UpdateDynamicInputs, dtensor_indexes);
   m_dmeta->ds_input_patching_list.push_back(patch_info);
   if (has_neg_size) {
     m_dmeta->negative_size_nodes.emplace_back(hpu_view_node);
@@ -137,8 +143,8 @@ void ViewOperatorDS::UpdateDynamicInputs(
   auto dtensor = dtensor_list[0]->toTensor();
   SymIntData& st_values = scalar_idx_list[0];
   UpdateShapeTensorSize(dtensor, st_values.values, orig_stack, launch_shapes);
-  auto new_shape = launch_shapes.patch_values.back();
-  auto has_neg_size = false;
+  const auto& new_shape = launch_shapes.patch_values.back();
+  bool has_neg_size = !st_values.values.empty() && new_shape.empty();
   for (auto val : new_shape) {
     if (val < 0) {
       has_neg_size = true;
@@ -146,8 +152,8 @@ void ViewOperatorDS::UpdateDynamicInputs(
     }
   }
   if (has_neg_size) {
-    // if the sizes are negative, remove the tensor and sizes
-    // The actual tensor and sizes are inserted in ResolveNegativeSizes
+    // if the sizes are negative (or cleared by UpdateShapeTensorSize for -1),
+    // remove the placeholder entry; ResolveNegativeSizes supplies exact sizes.
     launch_shapes.ds_tensors.pop_back();
     launch_shapes.patch_values.pop_back();
   }

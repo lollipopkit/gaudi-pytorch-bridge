@@ -15,6 +15,7 @@
 #include <ATen/Parallel.h>
 #include <c10/util/thread_name.h>
 #include <future>
+#include <utility>
 
 #include "habana_helpers/logging.h"
 #include "habana_lazy/lazy_graph_hash_disabler.h"
@@ -202,7 +203,7 @@ AccThreadPoolFast<Queue>::AccThreadPoolFast() : stop_(false), ex_ptr_(nullptr) {
 template <template <typename> typename Queue>
 AccThreadPoolFast<Queue>::~AccThreadPoolFast() {
   // set flag to true to break main loop in the acc thread
-  tasks_.push({[this]() { stop_ = true; }});
+  tasks_.push({[this]() { stop_ = true; }, true});
   try {
     thread_.join();
   } catch (const std::exception& ex) {
@@ -239,15 +240,19 @@ void AccThreadPoolFast<Queue>::waitWorkComplete() {
 }
 
 template <template <typename> typename Queue>
-void AccThreadPoolFast<Queue>::executePendingTask(
-    std::function<void()>&& task) {
+void AccThreadPoolFast<Queue>::executePendingTask(AccTaskInternal&& task) {
+  if (!task.intra_task_ && has_exception_.load(std::memory_order_acquire)) {
+    return;
+  }
   try {
     DisableRunningHashUpdates disable;
-    task();
+    task.fun_();
   } catch (...) {
-    ex_ptr_ = std::current_exception();
-    stop_ = true;
-    return;
+    std::lock_guard<std::mutex> lock(ex_mutex_);
+    if (!ex_ptr_) {
+      ex_ptr_ = std::current_exception();
+    }
+    has_exception_.store(true, std::memory_order_release);
   }
 }
 
@@ -259,9 +264,8 @@ void AccThreadPoolFast<Queue>::discardPendingTasks() {
 template <template <typename> typename Queue>
 void AccThreadPoolFast<Queue>::main_loop() {
   while (!stop_) {
-    executePendingTask(std::move(tasks_.pop().fun_));
+    executePendingTask(tasks_.pop());
   }
-  // in case of exception has been thrown
   while (!tasks_.empty()) {
     auto task = tasks_.pop();
     if (task.intra_task_) {
@@ -272,17 +276,35 @@ void AccThreadPoolFast<Queue>::main_loop() {
 
 template <template <typename> typename Queue>
 void AccThreadPoolFast<Queue>::checkNoException() {
+  if (!has_exception_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!inThreadPool()) {
+    // Drain any queued user tasks submitted before the exception was observed
+    // while has_exception_ is still true so they are skipped instead of running
+    // after recovery.
+    std::promise<void> drain_barrier;
+    std::future<void> drained = drain_barrier.get_future();
+    tasks_.push({[&drain_barrier]() { drain_barrier.set_value(); }, true});
+    drained.wait();
+  }
+  std::exception_ptr ex;
+  {
+    std::lock_guard<std::mutex> lock(ex_mutex_);
+    ex = std::exchange(ex_ptr_, nullptr);
+    has_exception_.store(false, std::memory_order_release);
+  }
+  if (!ex) {
+    return;
+  }
   try {
-    if (ex_ptr_) {
-      std::rethrow_exception(ex_ptr_);
-    }
-  } catch (const std::exception& ex) {
+    std::rethrow_exception(ex);
+  } catch (const std::exception& e) {
     PT_BRIDGE_FATAL(
-        "Exception in acc thread pool task has been thrown: ", ex.what());
+        "Exception in acc thread pool task has been thrown: ", e.what());
   } catch (...) {
     PT_BRIDGE_FATAL("Exception in acc thread pool task has been thrown");
   }
-  ex_ptr_ = nullptr;
 }
 
 template class AccThreadPoolFast<LockFreeQueueDefaultSize>;
