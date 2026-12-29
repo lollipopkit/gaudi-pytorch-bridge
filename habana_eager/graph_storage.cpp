@@ -14,10 +14,13 @@
  */
 #include <string>
 
+#include "backend/habana_device/hpu_cached_devices.h"
 #include "backend/jit_graph_cache.h"
+#include "backend/kernel/hpu_recipe_cache.h"
 #include "habana_eager/eager_context.h"
 #include "habana_eager/graph_storage.h"
 #include "habana_helpers/logging.h"
+#include "habana_serialization/cache_version.h"
 
 namespace habana::graph {
 
@@ -59,6 +62,127 @@ size_t GraphStorage::add_new_recipe(
       "Recipe group added to storage. recipe_group_id: ",
       output_recipe_group_id);
   return output_recipe_group_id;
+}
+
+std::optional<size_t> GraphStorage::add_prebuilt_recipe(
+    uint64_t recipe_hash,
+    const std::string& parent_graph_name,
+    size_t expected_num_inputs,
+    size_t expected_storage_offsets_key,
+    size_t expected_perm_hash,
+    std::vector<size_t> outputs_order,
+    InputViewBaseSizes input_view_base_sizes,
+    H2dScalesIndicesNames h2d_scales_idx_names,
+    AdjacentCastFp8Indices adjacent_cast_fp8_indices) {
+  PT_EAGER_TRACE;
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return std::nullopt;
+  }
+  auto recipe_holder = HPUDeviceContext::recipe_cache().get_by_hash(
+      static_cast<size_t>(recipe_hash));
+  if (!recipe_holder || !recipe_holder->rvs_ || !recipe_holder->rl_) {
+    return std::nullopt;
+  }
+  const auto& rvs = *recipe_holder->rvs_;
+  if (rvs.dynamic_graph) {
+    return std::nullopt;
+  }
+  if (outputs_order.size() != rvs.num_outputs ||
+      rvs.num_outputs != rvs.get_aten_output_num()) {
+    PT_EAGER_WARN(
+        "Prebuilt recipe output count mismatch for hash ",
+        recipe_hash,
+        ": manifest=",
+        outputs_order.size(),
+        ", rvs.num_outputs=",
+        rvs.num_outputs,
+        ", rvs.aten_outputs=",
+        rvs.get_aten_output_num());
+    return std::nullopt;
+  }
+  // Verify outputs_order is a valid permutation of [0, N).
+  std::vector<bool> seen_out(outputs_order.size(), false);
+  for (size_t idx : outputs_order) {
+    if (idx >= outputs_order.size() || seen_out[idx]) {
+      PT_EAGER_WARN(
+          "Prebuilt recipe invalid outputs_order permutation for hash ",
+          recipe_hash);
+      return std::nullopt;
+    }
+    seen_out[idx] = true;
+  }
+  // Validate all input indices in manifest metadata against expected_num_inputs.
+  for (const auto& [idx, base_sizes] : input_view_base_sizes) {
+    (void)base_sizes;
+    if (idx < 0 || static_cast<size_t>(idx) >= expected_num_inputs) {
+      return std::nullopt;
+    }
+  }
+  for (const auto& [idxs, op_name] : h2d_scales_idx_names) {
+    (void)op_name;
+    for (size_t idx : idxs) {
+      if (idx >= expected_num_inputs) {
+        return std::nullopt;
+      }
+    }
+  }
+  for (const auto& [parent_id, child_id] : adjacent_cast_fp8_indices) {
+    if (parent_id >= expected_num_inputs || child_id >= expected_num_inputs) {
+      return std::nullopt;
+    }
+  }
+
+  const size_t output_recipe_group_id = m_storage_vec.size();
+  m_storage_vec.emplace_back(
+      output_recipe_group_id,
+      std::move(recipe_holder),
+      recipe_hash,
+      parent_graph_name,
+      expected_num_inputs,
+      expected_storage_offsets_key,
+      expected_perm_hash,
+      std::move(outputs_order),
+      std::move(input_view_base_sizes),
+      std::move(h2d_scales_idx_names),
+      std::move(adjacent_cast_fp8_indices));
+  return output_recipe_group_id;
+}
+
+CompiledRecipeMetadata GraphStorage::get_recipe_metadata(size_t recipe_id) {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return {};
+  }
+  HPUDeviceContext::lowering_thread().waitWorkComplete();
+  HPUDeviceContext::compile_thread_pool().waitWorkComplete();
+  if (recipe_id >= m_storage_vec.size()) {
+    return {};
+  }
+  return m_storage_vec.at(recipe_id).GetCompiledMetadata();
+}
+
+void GraphStorage::flush_recipe_disk_cache() {
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return;
+  }
+  HPUDeviceContext::lowering_thread().waitWorkComplete();
+  HPUDeviceContext::compile_thread_pool().waitWorkComplete();
+  HPUDeviceContext::flush_disk_cache();
+}
+
+CacheEnvInfo GraphStorage::get_cache_env_info() const {
+  CacheEnvInfo info;
+  if (!HPUDeviceContext::is_device_acquired()) {
+    return info;
+  }
+  auto& rc = HPUDeviceContext::recipe_cache();
+  info.cache_path = rc.get_cache_path();
+  info.disk_cache_enabled = rc.is_disk_cache_enabled();
+  info.is_dynamic_quantization = HPUDeviceContext::get_is_dynamic_quantization();
+  info.cache_id_suffix = rc.get_cache_id_suffix();
+  if (info.cache_id_suffix.empty()) {
+    info.libs_env_hash = CacheVersion::libs_env_hash();
+  }
+  return info;
 }
 
 torch::jit::Stack GraphStorage::launch_recipe(

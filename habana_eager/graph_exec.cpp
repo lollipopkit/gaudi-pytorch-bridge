@@ -374,7 +374,10 @@ GraphExec::GraphExec(
       m_in_symbol_idx_map(in_symbol_idx_map),
       m_range_infos(range_infos),
       m_const_indexes(const_indexes),
-      m_has_dynamic_marked_tensors(has_dynamic_marked_tensors) {
+      m_has_dynamic_marked_tensors(has_dynamic_marked_tensors),
+      m_last_launch_info(
+          std::make_shared<
+              habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>()) {
   PT_EAGER_TRACE;
 
   if (m_graph_name.find("_fx") != std::string::npos) {
@@ -486,9 +489,26 @@ void MarkNonReciprocalH2dScales(
 // Patching H2D scale tensors created in HandleH2dScales pass
 // with values from CPU tensors.
 void GraphExec::PatchScaleH2dTensors(torch::jit::Stack& orig_stack) {
+  static const AdjacentCastFp8Indices kEmptyAdjacent{};
+  const auto& adjacent = m_graph_and_meta
+      ? m_graph_and_meta->get_adjacent_cast_fp8_indices()
+      : kEmptyAdjacent;
+  PatchScaleH2dTensorsImpl(m_h2d_scales_idx_names, adjacent, orig_stack);
+}
+
+void GraphExec::PatchScaleH2dTensorsImpl(
+    const H2dScalesIndicesNames& h2d_scales_idx_names,
+    const AdjacentCastFp8Indices& adjacent_cast_fp8_indices,
+    torch::jit::Stack& orig_stack) {
   PT_EAGER_TRACE;
+  if (h2d_scales_idx_names.empty()) {
+    return;
+  }
   // Patching hw-aligned scales with preallocated H2D tensors.
+  // Ensure H2D scales table is initialized on the serialized lowering thread
+  // (or main thread when pipelining is disabled); CreateH2dScales() is idempotent.
   auto& h2d_scales_cache = HPUDeviceContext::h2d_scales_cache();
+  h2d_scales_cache.CreateH2dScales();
   h2d_scales_cache.UpdateCurrentIndicesOfH2dScales();
   std::vector<size_t> non_hw_scales_indices;
 
@@ -497,7 +517,7 @@ void GraphExec::PatchScaleH2dTensors(torch::jit::Stack& orig_stack) {
   bool gemm_trivial_scales_optimization_enabled =
       GET_ENV_FLAG_NEW(PT_HPU_H2D_TRIVIAL_SCALES_MODE) > 1;
 
-  for (const auto& [scale_indices, node_name] : m_h2d_scales_idx_names) {
+  for (const auto& [scale_indices, node_name] : h2d_scales_idx_names) {
     if ((node_name == "hpu::cast_to_fp8_v2" or
          node_name == "hpu::cast_from_fp8") and
         cast_trivial_scales_optimization_enabled and
@@ -610,9 +630,105 @@ void GraphExec::PatchScaleH2dTensors(torch::jit::Stack& orig_stack) {
             &h2d_pointer));
   }
   if (GET_ENV_FLAG_NEW(PT_HPU_MARK_NON_RECIPROCAL_CASTS)) {
-    MarkNonReciprocalH2dScales(
-        m_graph_and_meta->get_adjacent_cast_fp8_indices(), orig_stack);
+    MarkNonReciprocalH2dScales(adjacent_cast_fp8_indices, orig_stack);
   }
+}
+
+CompiledRecipeMetadata GraphExec::GetCompiledMetadata(
+    size_t storage_offsets_key) const {
+  CompiledRecipeMetadata meta;
+  if (m_dynamic || m_has_randoms || !m_const_indexes.empty() || !m_graph ||
+      !m_graph_and_meta || !m_last_launch_info) {
+    return meta;
+  }
+  uint64_t hash = 0;
+  bool has_const_inputs = false;
+  size_t perm_hash = 0;
+  size_t rvs_num_outputs = 0;
+  size_t rvs_aten_output_num = 0;
+  size_t rvs_num_induplicates = 0;
+  {
+    std::lock_guard<std::mutex> lg(m_last_launch_info->mu);
+    if (!m_last_launch_info->ready) {
+      return meta;
+    }
+    hash = m_last_launch_info->recipe_hash;
+    has_const_inputs = m_last_launch_info->has_const_inputs;
+    perm_hash = m_last_launch_info->perm_hash;
+    rvs_num_outputs = m_last_launch_info->rvs_num_outputs;
+    rvs_aten_output_num = m_last_launch_info->rvs_aten_output_num;
+    rvs_num_induplicates = m_last_launch_info->rvs_num_induplicates;
+  }
+  static const bool log_fx_reject = []() {
+    const char* v = std::getenv("PT_HPU_FX_CACHE_LOG");
+    return v != nullptr && v[0] != '\0' && std::string(v) != "0" &&
+        std::string(v) != "false";
+  }();
+  auto reject = [&](const char* reason) {
+    if (log_fx_reject) {
+      PT_EAGER_WARN(
+          "[FX_CACHE_META_REJECT] graph=",
+          m_graph_name,
+          " reason=",
+          reason,
+          " hash=",
+          hash,
+          " const=",
+          has_const_inputs,
+          " indup=",
+          rvs_num_induplicates,
+          " perm=",
+          perm_hash,
+          " ord=",
+          m_outputs_order.size(),
+          " nout=",
+          rvs_num_outputs,
+          " aten_out=",
+          rvs_aten_output_num,
+          " prealloc=",
+          m_has_preallocated_outputs);
+    }
+    return meta;
+  };
+  if (hash == 0 || has_const_inputs || rvs_num_induplicates > 0 ||
+      perm_hash != 0) {
+    return reject("hash_const_indup_perm");
+  }
+  if (m_has_preallocated_outputs) {
+    if (m_outputs_order.size() != rvs_num_outputs ||
+        rvs_num_outputs != rvs_aten_output_num) {
+      return reject("prealloc_output_mismatch");
+    }
+  } else if (rvs_num_outputs > 0) {
+    return reject("no_prealloc_with_outputs");
+  }
+  // Trivial H2D scale mode can drop a CPU scale input to None based on its
+  // runtime value (1.0 or reciprocal), which changes the compiled Synapse recipe.
+  if (!m_h2d_scales_idx_names.empty() &&
+      GET_ENV_FLAG_NEW(PT_HPU_H2D_TRIVIAL_SCALES_MODE) > 0) {
+    return meta;
+  }
+  const auto adjacent_cast_fp8_indices =
+      m_graph_and_meta->get_adjacent_cast_fp8_indices();
+  // Non-reciprocal cast marking folds reciprocal adjacent casts into the
+  // compiled Synapse recipe hash based on runtime scale values.
+  if (GET_ENV_FLAG_NEW(PT_HPU_MARK_NON_RECIPROCAL_CASTS) &&
+      !adjacent_cast_fp8_indices.empty()) {
+    return meta;
+  }
+  meta.valid = true;
+  meta.recipe_hash = hash;
+  meta.num_inputs = m_graph->inputs().size();
+  meta.storage_offsets_key = storage_offsets_key;
+  meta.perm_hash = perm_hash;
+  meta.outputs_order = m_outputs_order;
+  meta.input_view_base_sizes.reserve(m_input_new_base_sizes.size());
+  for (const auto& kv : m_input_new_base_sizes) {
+    meta.input_view_base_sizes.emplace_back(kv.first, kv.second);
+  }
+  meta.h2d_scales_idx_names = m_h2d_scales_idx_names;
+  meta.adjacent_cast_fp8_indices = adjacent_cast_fp8_indices;
+  return meta;
 }
 
 std::string GraphExec::LogRecipeInfo(torch::jit::Stack& example_inputs) {
@@ -896,6 +1012,12 @@ torch::jit::Stack GraphExec::LaunchRecipe(
     auto* impl = input_tensor.unsafeGetTensorImpl();
     impl->set_storage_offset(0);
     impl->set_sizes_contiguous(base_sizes_to_set);
+    if (base_sizes_to_set != base_sizes && m_last_launch_info) {
+      std::lock_guard<std::mutex> lg(m_last_launch_info->mu);
+      if (m_last_launch_info->ready) {
+        m_last_launch_info->recipe_hash = 0;
+      }
+    }
     input_base_sizes_pair.second = base_sizes_to_set;
   }
 
@@ -960,12 +1082,12 @@ torch::jit::Stack GraphExec::LaunchRecipe(
     if (m_is_pipeline_supported) {
       auto habana_launch_op =
           std::make_unique<habana::HabanaLaunchOpPT>(m_graph_and_meta);
+      habana_launch_op->set_recipe_metadata_sink(m_last_launch_info);
       habana_launch_op->set_input_stack(stack);
       habana_launch_op->set_symbol_values(in_symbol_value_map);
+      auto& launch_input_stack = habana_launch_op->get_input_stack();
       HabanaLaunchOpPipeline::LoweringTask(
-          std::move(habana_launch_op),
-          habana_launch_op->get_input_stack(),
-          maybe_outputs);
+          std::move(habana_launch_op), launch_input_stack, maybe_outputs);
       auto opname = m_graph_and_meta->GetOpOrGraphName();
       LOP::emit_event_fast(
           false,
@@ -986,6 +1108,7 @@ torch::jit::Stack GraphExec::LaunchRecipe(
       return {};
     } else {
       habana::HabanaLaunchOpPT habana_launch_op(m_graph_and_meta);
+      habana_launch_op.set_recipe_metadata_sink(m_last_launch_info);
       habana_launch_op.set_input_stack(stack);
       habana_launch_op.set_symbol_values(in_symbol_value_map);
       habana_launch_op.run(

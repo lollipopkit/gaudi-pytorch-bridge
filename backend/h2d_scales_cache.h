@@ -16,6 +16,7 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+#include <mutex>
 #include <unordered_map>
 
 namespace habana::backend {
@@ -64,6 +65,8 @@ class H2dScalesCache {
       void** h2d_pointer = nullptr);
 
  private:
+  std::mutex init_mutex_;
+  bool initialized_{false};
   ScalarToScalesMap h2d_scales_map_;
 };
 

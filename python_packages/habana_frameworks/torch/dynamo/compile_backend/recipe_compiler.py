@@ -256,6 +256,7 @@ class HabanaGraphModule(torch.nn.Module):
         from ._recipe_compiler_C import (
             EmptyBatchData,
             EmptyBatchSpec,
+            PrebuiltGuardMismatchError,
             RangeInfo,
             batch_empty,
             calculate_symval_hashcode,
@@ -277,6 +278,7 @@ class HabanaGraphModule(torch.nn.Module):
             sorted(self._in_to_out_dups.items(), key=lambda item: item[1]) if self._in_to_out_dups is not None else None
         )
         self._RangeInfo = RangeInfo
+        self._PrebuiltGuardMismatchError = PrebuiltGuardMismatchError
         self._batch_empty = batch_empty
         self._calculate_symval_hashcode = calculate_symval_hashcode
         self._graph_compile = graph_compile
@@ -325,9 +327,15 @@ class HabanaGraphModule(torch.nn.Module):
         )
         self._use_fast_launch = (
             not self._dynamic
-            and not self._force_static_compile
+            and (not self._force_static_compile or not self._pholder_symbolic_dict)
             and not self._has_randoms
             and self._outputs_batch_spec is not None
+        )
+        self._first_launch_cb = None
+        self._jit_ir_digest = None
+        self._prebuilt_recipe_ctxs = {}
+        self._always_recompile_static = (
+            self._force_static_compile and self._dynamic and not self._pholder_symbolic_dict
         )
 
     @property
@@ -353,16 +361,42 @@ class HabanaGraphModule(torch.nn.Module):
     def __call__(self, *args):
         # Steady-state static compiled fast path: single positional C++ call
         # with zero per-call imports, kwargs dicts, or output list round-trips.
+        skip_cluster_cache = False
         if self._recipe_id is not None and self._use_fast_launch:
-            out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
-            if self._in_to_out_dups_sorted is not None:
-                out_stack = (
-                    list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
-                )
-                for input_index, output_index in self._in_to_out_dups_sorted:
-                    out_stack.insert(output_index, args[input_index])
-                out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
-            return out_stack
+            prebuilt_ctx = self._prebuilt_recipe_ctxs.get(self._recipe_id)
+            if prebuilt_ctx is None:
+                out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
+                if self._in_to_out_dups_sorted is not None:
+                    out_stack = (
+                        list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
+                    )
+                    for input_index, output_index in self._in_to_out_dups_sorted:
+                        out_stack.insert(output_index, args[input_index])
+                    out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
+                return out_stack
+            try:
+                from .fx_frontend_cache import matches_cluster_inputs_sig
+
+                if not matches_cluster_inputs_sig(args, prebuilt_ctx[4][0]):
+                    raise self._PrebuiltGuardMismatchError(
+                        "Prebuilt cluster fast-launch input signature mismatch"
+                    )
+                out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
+                if self._in_to_out_dups_sorted is not None:
+                    out_stack = (
+                        list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
+                    )
+                    for input_index, output_index in self._in_to_out_dups_sorted:
+                        out_stack.insert(output_index, args[input_index])
+                    out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
+                return out_stack
+            except self._PrebuiltGuardMismatchError:
+                from .fx_frontend_cache import record_cluster_recipe_fallback
+
+                bad_ctx = self._prebuilt_recipe_ctxs.pop(self._recipe_id, None)
+                record_cluster_recipe_fallback(bad_ctx)
+                self._recipe_id = None
+                skip_cluster_cache = True
 
         inputs = args
 
@@ -395,13 +429,14 @@ class HabanaGraphModule(torch.nn.Module):
         if self._force_static_compile:
             if self._pholder_symbolic_dict:
                 self._recipe_id = self._symval_recipe_id_map.get(curr_symval_hash, None)
-            elif self._dynamic:
+            elif self._dynamic or self._always_recompile_static:
                 # If symbols not properly captured (pholder_symbolic_dict is empty)
                 # even though graph is dynamic, Recompilation is needed
                 # to avoid false negative cases of symbols not changing
                 self._recipe_id = None
             self._dynamic = False
 
+        pending_cluster_save_ctx = None
         if self._recipe_id is None:
             # self.check_for_random_ops()
             if self._dynamic:
@@ -416,20 +451,43 @@ class HabanaGraphModule(torch.nn.Module):
                 if len(is_reusable) > 0:
                     is_reusable = (False, False) + is_reusable
 
-            self._recipe_id = self._graph_compile(
-                graph=self._jit_ir,
-                parent_graph_name=self._name,
-                inputs=inputs,
-                is_reusable=is_reusable,
-                dynamic=self._dynamic,
-                inference=self._inference,
-                has_preallocated_outputs=bool(outputs),
-                has_randoms=self._has_randoms,
-                in_symbol_idx_map=self._pholder_symbolic_dict,
-                range_infos=self._range_list,
-                const_indexes=self._const_input_indexes,
-                has_dynamic_marked_tensors=self._has_dynamic_marked_tensors,
-            )
+            prebuilt_rid = None
+            cluster_save_ctx = None
+            if (
+                not skip_cluster_cache
+                and self._first_launch_cb is None
+                and self._inference
+                and not self._dynamic
+                and not self._always_recompile_static
+                and not self._has_randoms
+                and not self._const_input_indexes
+                and bool(outputs)
+            ):
+                from .fx_frontend_cache import try_lookup_cluster_recipe_cache
+
+                prebuilt_rid, cluster_save_ctx = try_lookup_cluster_recipe_cache(
+                    self, inputs, outputs, is_reusable
+                )
+
+            if prebuilt_rid is not None:
+                self._recipe_id = prebuilt_rid
+                self._prebuilt_recipe_ctxs[prebuilt_rid] = cluster_save_ctx
+            else:
+                self._recipe_id = self._graph_compile(
+                    graph=self._jit_ir,
+                    parent_graph_name=self._name,
+                    inputs=inputs,
+                    is_reusable=is_reusable,
+                    dynamic=self._dynamic,
+                    inference=self._inference,
+                    has_preallocated_outputs=bool(outputs),
+                    has_randoms=self._has_randoms,
+                    in_symbol_idx_map=self._pholder_symbolic_dict,
+                    range_infos=self._range_list,
+                    const_indexes=self._const_input_indexes,
+                    has_dynamic_marked_tensors=self._has_dynamic_marked_tensors,
+                )
+                pending_cluster_save_ctx = cluster_save_ctx
 
             if curr_symval_hash is not None:
                 self._symval_recipe_id_map[curr_symval_hash] = self._recipe_id
@@ -439,7 +497,57 @@ class HabanaGraphModule(torch.nn.Module):
         elif self._has_randoms:
             inputs = (None, None) + inputs
 
-        out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
+        if self._recipe_id in self._prebuilt_recipe_ctxs:
+            from .fx_frontend_cache import matches_cluster_runtime_sig, record_cluster_recipe_fallback
+
+            prebuilt_ctx = self._prebuilt_recipe_ctxs[self._recipe_id]
+            sig_ok = (
+                prebuilt_ctx is not None
+                and matches_cluster_runtime_sig(inputs, outputs, prebuilt_ctx[4])
+            )
+            try:
+                if not sig_ok:
+                    raise self._PrebuiltGuardMismatchError(
+                        "Prebuilt cluster runtime geometry/scalar signature mismatch"
+                    )
+                out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
+            except self._PrebuiltGuardMismatchError:
+                bad_ctx = self._prebuilt_recipe_ctxs.pop(self._recipe_id, None)
+                self._recipe_id = None
+                if curr_symval_hash is not None:
+                    self._symval_recipe_id_map.pop(curr_symval_hash, None)
+                record_cluster_recipe_fallback(bad_ctx)
+                is_reusable = tuple(self.is_reusables)
+                self._recipe_id = self._graph_compile(
+                    graph=self._jit_ir,
+                    parent_graph_name=self._name,
+                    inputs=inputs,
+                    is_reusable=is_reusable,
+                    dynamic=self._dynamic,
+                    inference=self._inference,
+                    has_preallocated_outputs=bool(outputs),
+                    has_randoms=self._has_randoms,
+                    in_symbol_idx_map=self._pholder_symbolic_dict,
+                    range_infos=self._range_list,
+                    const_indexes=self._const_input_indexes,
+                    has_dynamic_marked_tensors=self._has_dynamic_marked_tensors,
+                )
+                if curr_symval_hash is not None:
+                    self._symval_recipe_id_map[curr_symval_hash] = self._recipe_id
+                out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
+        else:
+            out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
+            if pending_cluster_save_ctx is not None:
+                from .fx_frontend_cache import schedule_cluster_recipe_cache_save
+
+                schedule_cluster_recipe_cache_save(
+                    self._recipe_id, self._name, pending_cluster_save_ctx
+                )
+
+        if self._first_launch_cb is not None:
+            cb = self._first_launch_cb
+            self._first_launch_cb = None
+            cb(self)
 
         # insert the inputs into the out stack
         if self._in_to_out_dups_sorted is not None:

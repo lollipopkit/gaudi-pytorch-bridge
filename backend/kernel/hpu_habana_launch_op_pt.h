@@ -14,6 +14,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <c10/util/Backtrace.h>
 #include <memory>
 #include "backend/cache/permute_cache.h"
@@ -215,6 +216,11 @@ void LoweringTask(
     torch::jit::Stack& stack,
     std::optional<std::vector<at::Tensor>> allocated_outputs,
     std::optional<std::vector<std::vector<int64_t>>> output_shapes = {});
+
+void LoweringTaskPrebuilt(
+    std::unique_ptr<HabanaLaunchOpPT>&& launch_op,
+    torch::jit::Stack& stack,
+    std::optional<std::vector<at::Tensor>> allocated_outputs);
 } // namespace HabanaLaunchOpPipeline
 
 namespace HabanaLaunchOpUtils {
@@ -241,6 +247,13 @@ class HabanaLaunchOpPT {
   explicit HabanaLaunchOpPT(
       std::shared_ptr<habana::OptimizedJITGraphAndMetaData>
           optimized_jit_graph_and_meta_data);
+  HabanaLaunchOpPT(
+      std::shared_ptr<RecipeHolder> prebuilt_recipe_holder,
+      size_t prebuilt_recipe_hash,
+      std::string name,
+      size_t graph_index,
+      c10::hpu::HPUStream stream,
+      bool is_pipeline_supported);
   ~HabanaLaunchOpPT();
 
   void CompileGraphWithRange(
@@ -271,6 +284,34 @@ class HabanaLaunchOpPT {
       bool dry_run = false,
       HabanaLaunchOpPipeline::PipelineCallBase& pipeline_execution =
           HabanaLaunchOpPipeline::NoPipeline);
+
+  void run_prebuilt(
+      torch::jit::Stack& stack,
+      std::optional<std::vector<at::Tensor>> allocated_outputs = {},
+      HabanaLaunchOpPipeline::PipelineCallBase& pipeline_execution =
+          HabanaLaunchOpPipeline::NoPipeline);
+
+  void ExecuteSynapseCachePrebuilt();
+
+  struct CompiledRecipeLaunchInfo {
+    std::mutex mu;
+    bool ready = false;
+    uint64_t recipe_hash = 0;
+    bool has_const_inputs = false;
+    size_t perm_hash = 0;
+    size_t rvs_num_outputs = 0;
+    size_t rvs_aten_output_num = 0;
+    size_t rvs_num_induplicates = 0;
+  };
+
+  void set_recipe_metadata_sink(
+      std::shared_ptr<CompiledRecipeLaunchInfo> launch_info_out) {
+    launch_info_out_ = std::move(launch_info_out);
+  }
+
+  const std::string& GetOpOrGraphName() const {
+    return name_;
+  }
 
   void ProcessIntermediateSymbolicShapes(habana_torch::jit::Graph& jit_graph);
   void CreateORUpdateExprSymbolicTable(RecipeValueSpec* rv = nullptr);
@@ -672,6 +713,12 @@ class HabanaLaunchOpPT {
   bool is_shape_agnostic_supported_ = false;
   bool require_h2d_ = false;
   bool require_st_ = false;
+
+  std::shared_ptr<RecipeHolder> prebuilt_recipe_holder_{nullptr};
+  size_t prebuilt_recipe_hash_{0};
+  std::shared_ptr<CompiledRecipeLaunchInfo> launch_info_out_{nullptr};
+  bool captured_has_const_inputs_{false};
+  void PublishRecipeMetadata(const RecipeValueSpec& rvs);
 
   size_t jit_graph_cache_hit_count_ = 0;
   unsigned set_module_name_in_outputs_metadata_count_ = 0;

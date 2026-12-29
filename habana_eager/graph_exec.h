@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +34,20 @@ namespace habana::graph {
 using InputSymbolIndexMap = std::unordered_map<std::string, int64_t>;
 using H2dScalesIndicesNames =
     std::vector<std::pair<std::vector<size_t>, std::string>>;
+
+using InputViewBaseSizes = std::vector<std::pair<int64_t, std::vector<int64_t>>>;
+
+struct CompiledRecipeMetadata {
+  bool valid = false;
+  uint64_t recipe_hash = 0;
+  size_t num_inputs = 0;
+  size_t storage_offsets_key = 0;
+  size_t perm_hash = 0;
+  std::vector<size_t> outputs_order;
+  InputViewBaseSizes input_view_base_sizes;
+  H2dScalesIndicesNames h2d_scales_idx_names;
+  AdjacentCastFp8Indices adjacent_cast_fp8_indices;
+};
 
 class GraphExec {
  public:
@@ -69,6 +84,13 @@ class GraphExec {
   void PrepareOptimizedGraphForLaunch(
       torch::jit::Stack& stack /**[in,out]*/
   );
+  CompiledRecipeMetadata GetCompiledMetadata(size_t storage_offsets_key) const;
+
+  static void PatchScaleH2dTensorsImpl(
+      const H2dScalesIndicesNames& h2d_scales_idx_names,
+      const AdjacentCastFp8Indices& adjacent_cast_fp8_indices,
+      torch::jit::Stack& orig_stack);
+
   GraphExec() = delete;
   GraphExec(const GraphExec&) = delete;
   GraphExec(GraphExec&&) noexcept = default;
@@ -132,6 +154,8 @@ class GraphExec {
   size_t m_initial_symval_hash = SIZE_MAX;
   size_t m_curr_symval_hash = 0;
   size_t m_initial_graph_key_with_perm = SIZE_MAX;
+  std::shared_ptr<habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>
+      m_last_launch_info;
 };
 
 } // namespace habana::graph

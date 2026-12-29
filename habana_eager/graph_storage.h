@@ -20,9 +20,19 @@
 
 namespace habana::graph {
 
+struct CacheEnvInfo {
+  std::string cache_path;
+  bool disk_cache_enabled = false;
+  bool is_dynamic_quantization = false;
+  std::string cache_id_suffix;
+  std::string libs_env_hash;
+};
+
 class GraphStorage {
  public:
   static GraphStorage& get();
+
+  CacheEnvInfo get_cache_env_info() const;
 
   size_t add_new_recipe(
       std::shared_ptr<habana_torch::jit::Graph> graph,
@@ -37,6 +47,18 @@ class GraphStorage {
       std::vector<habana_helpers::RangeInfo>& range_infos,
       std::vector<int64_t>& const_indexes,
       bool has_dynamic_marked_tensors);
+  std::optional<size_t> add_prebuilt_recipe(
+      uint64_t recipe_hash,
+      const std::string& parent_graph_name,
+      size_t expected_num_inputs,
+      size_t expected_storage_offsets_key,
+      size_t expected_perm_hash,
+      std::vector<size_t> outputs_order,
+      InputViewBaseSizes input_view_base_sizes,
+      H2dScalesIndicesNames h2d_scales_idx_names,
+      AdjacentCastFp8Indices adjacent_cast_fp8_indices);
+  CompiledRecipeMetadata get_recipe_metadata(size_t recipe_id);
+  void flush_recipe_disk_cache();
   torch::jit::Stack launch_recipe(
       size_t recipe_id,
       torch::jit::Stack& inputs,

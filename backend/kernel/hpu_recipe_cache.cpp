@@ -77,9 +77,20 @@ void RecipeCacheLRU::insert(
 
   if (!val->rvs_->dynamic_graph) {
     while (
-        (map_.size() >= max_size_ || habana::IsHostMemoryThresholdReached()) &&
+        (map_.size() + disk_hash_map_.size() >= max_size_ ||
+         habana::IsHostMemoryThresholdReached()) &&
         drop_lru_impl()) {
     }
+  }
+
+  const size_t hash_code = key->hashCode();
+  auto dhit = disk_hash_map_.find(hash_code);
+  if (dhit != disk_hash_map_.end()) {
+    dhit->second->second->rvs_->decrement_recipe_count();
+    RecipeValueSpec::total_recipe_ntbytes -=
+        dhit->second->second->rl_->ntensorbytes_;
+    disk_hash_list_.erase(dhit->second);
+    disk_hash_map_.erase(dhit);
   }
 
   val->rvs_->increment_recipe_count();
@@ -88,11 +99,12 @@ void RecipeCacheLRU::insert(
   if (mit != map_.end()) {
     PT_BRIDGE_DEBUG(
         "problematic key ",
-        key->hashCode(),
+        hash_code,
         " another recipe already exists in cache");
   } else {
     list_.emplace_front(key, val);
     map_.emplace(key, list_.begin());
+    hash_to_lru_it_[hash_code] = list_.begin();
 
     RecipeValueSpec::total_recipe_ntbytes += val->rl_->ntensorbytes_;
   }
@@ -124,6 +136,37 @@ std::shared_ptr<RecipeHolder> RecipeCacheLRU::get(
           "recipe was not found in LRU cache, but was found on disk, key:",
           key->hashCode());
       insert(key, val);
+      return val;
+    }
+  }
+  return {nullptr};
+}
+
+std::shared_ptr<RecipeHolder> RecipeCacheLRU::get_by_hash(size_t hash_code) {
+  std::lock_guard<std::mutex> lg(mutex_);
+  auto hit = hash_to_lru_it_.find(hash_code);
+  if (hit != hash_to_lru_it_.end()) {
+    list_.splice(list_.begin(), list_, hit->second);
+    return list_.front().second;
+  }
+  auto dhit = disk_hash_map_.find(hash_code);
+  if (dhit != disk_hash_map_.end()) {
+    disk_hash_list_.splice(disk_hash_list_.begin(), disk_hash_list_, dhit->second);
+    return disk_hash_list_.front().second;
+  }
+  if (disk_cache_) {
+    auto val = disk_cache_->FindByHash(hash_code);
+    if (val) {
+      if (!val->rvs_->dynamic_graph) {
+        while ((map_.size() + disk_hash_map_.size() >= max_size_ ||
+                habana::IsHostMemoryThresholdReached()) &&
+               drop_lru_impl()) {
+        }
+      }
+      val->rvs_->increment_recipe_count();
+      RecipeValueSpec::total_recipe_ntbytes += val->rl_->ntensorbytes_;
+      disk_hash_list_.emplace_front(hash_code, val);
+      disk_hash_map_[hash_code] = disk_hash_list_.begin();
       return val;
     }
   }
@@ -174,7 +217,12 @@ RecipeCacheLRU::dropped_recipe_t RecipeCacheLRU::drop_lru_impl(
       RecipeValueSpec::total_recipe_ntbytes -= lit->second->rl_->ntensorbytes_;
 
       // Drop the entry from map_ and list_
+      const size_t dropped_hash = lit->first->hashCode();
       dropped_recipe_t dropped_recipe(std::make_pair(lit->first, lit->second));
+      auto hit = hash_to_lru_it_.find(dropped_hash);
+      if (hit != hash_to_lru_it_.end() && hit->second == lit) {
+        hash_to_lru_it_.erase(hit);
+      }
       map_.erase(lit->first);
       list_.erase(lit);
       PT_BRIDGE_DEBUG(
@@ -188,6 +236,21 @@ RecipeCacheLRU::dropped_recipe_t RecipeCacheLRU::drop_lru_impl(
           "all recipes are in use used_recipe_count=",
           map_.size(),
           " can not drop any recipe");
+    }
+  }
+  if (!disk_hash_list_.empty()) {
+    auto dlit = disk_hash_list_.end();
+    dlit--;
+    while (dlit->second->is_in_use() && dlit != disk_hash_list_.begin()) {
+      dlit--;
+    }
+    if (!dlit->second->is_in_use()) {
+      dlit->second->rvs_->decrement_recipe_count();
+      RecipeValueSpec::total_recipe_ntbytes -= dlit->second->rl_->ntensorbytes_;
+      dropped_recipe_t dropped_recipe(std::make_pair(nullptr, dlit->second));
+      disk_hash_map_.erase(dlit->first);
+      disk_hash_list_.erase(dlit);
+      return dropped_recipe;
     }
   }
   return {};
@@ -215,23 +278,27 @@ void RecipeCacheLRU::InitDiskCache() {
 }
 
 void RecipeCacheLRU::ResetDiskCache() {
+  std::lock_guard<std::mutex> lg(mutex_);
   recipe_cache_config_.reload();
   InitDiskCache();
 }
 
 void RecipeCacheLRU::DeleteDiskCache() {
+  std::lock_guard<std::mutex> lg(mutex_);
   if (disk_cache_) {
     disk_cache_.reset();
   }
 }
 
 void RecipeCacheLRU::FlushDiskCache() {
+  std::lock_guard<std::mutex> lg(mutex_);
   if (disk_cache_) {
     disk_cache_->flush();
   }
 }
 
 void RecipeCacheLRU::UpdateCachePath(const std::string& new_path) {
+  std::lock_guard<std::mutex> lg(mutex_);
   std::string config = GET_ENV_FLAG_NEW(PT_HPU_RECIPE_CACHE_CONFIG);
   auto pos = config.find(',');
   std::string new_config =
@@ -249,15 +316,21 @@ void RecipeCacheLRU::SetHostMemoryThreshold(uint32_t host_memory_threshold) {
 }
 
 size_t RecipeCacheLRU::Size() const {
+  std::lock_guard<std::mutex> lg(mutex_);
   size_t size = 0;
   for (auto const& [recipeArgumentSpec, RecipeHolder] : list_) {
     size += recipeArgumentSpec->Size();
+    size += RecipeHolder->Size();
+  }
+  for (auto const& [hash_code, RecipeHolder] : disk_hash_list_) {
+    (void)hash_code;
     size += RecipeHolder->Size();
   }
   return size;
 }
 
 void RecipeCacheLRU::Serialize() {
+  std::lock_guard<std::mutex> lg(mutex_);
   if (recipe_cache_config_.path().empty()) {
     PT_BRIDGE_DEBUG("disk recipe cache not path, cannot serialize");
     return;
@@ -274,6 +347,7 @@ void RecipeCacheLRU::Serialize() {
 }
 
 void RecipeCacheLRU::Deserialize() {
+  std::lock_guard<std::mutex> lg(mutex_);
   if (recipe_cache_config_.path().empty()) {
     PT_BRIDGE_DEBUG("disk recipe cache not path, cannot De-serialize");
     return;
@@ -284,9 +358,17 @@ void RecipeCacheLRU::Deserialize() {
 }
 
 size_t RecipeCacheLRU::SynapseRecipeSize() const {
+  std::lock_guard<std::mutex> lg(mutex_);
   size_t size = 0;
   for (auto const& p : list_) {
-    size += p.second->rl_->recipe_->get_recipe_host_mem_size();
+    if (p.second->rl_->recipe_) {
+      size += p.second->rl_->recipe_->get_recipe_host_mem_size();
+    }
+  }
+  for (auto const& p : disk_hash_list_) {
+    if (p.second->rl_->recipe_) {
+      size += p.second->rl_->recipe_->get_recipe_host_mem_size();
+    }
   }
   return size;
 }
@@ -349,9 +431,13 @@ void DiskCache::flush() {
 
 // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
 std::shared_ptr<RecipeHolder> DiskCache::Find(const RecipeArgumentSpec& spec) {
+  return FindByHash(spec.hashCode());
+}
+
+std::shared_ptr<RecipeHolder> DiskCache::FindByHash(size_t hash_code) {
   std::stringstream ss;
   auto recipe = recipe_cache_.lookup(
-      std::to_string(spec.hashCode()) + cache_id_suffix_, ss);
+      std::to_string(hash_code) + cache_id_suffix_, ss);
   return recipe ? std::make_shared<RecipeHolder>(ss, *recipe) : nullptr;
 }
 // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)

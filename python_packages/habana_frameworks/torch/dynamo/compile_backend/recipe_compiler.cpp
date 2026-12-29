@@ -330,4 +330,70 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "calculate_symval_hashcode",
       &calculate_symval_hashcode,
       "Calculate hash key of graph input tensor shapes and strides");
+  py::register_exception<habana::graph::PrebuiltGuardMismatchError>(
+      m, "PrebuiltGuardMismatchError");
+  m.def("get_cache_env_info", []() {
+    auto info = habana::graph::GraphStorage::get().get_cache_env_info();
+    py::dict d;
+    d["cache_path"] = info.cache_path;
+    d["disk_cache_enabled"] = info.disk_cache_enabled;
+    d["is_dynamic_quantization"] = info.is_dynamic_quantization;
+    d["cache_id_suffix"] = info.cache_id_suffix;
+    d["libs_env_hash"] = info.libs_env_hash;
+    return d;
+  });
+  m.def("get_recipe_metadata", [](size_t recipe_id) -> py::object {
+    auto meta = habana::graph::GraphStorage::get().get_recipe_metadata(recipe_id);
+    if (!meta.valid) {
+      return py::none();
+    }
+    py::dict d;
+    d["recipe_hash"] = meta.recipe_hash;
+    d["num_inputs"] = meta.num_inputs;
+    d["storage_offsets_key"] = meta.storage_offsets_key;
+    d["perm_hash"] = meta.perm_hash;
+    d["outputs_order"] = meta.outputs_order;
+    d["input_view_base_sizes"] = meta.input_view_base_sizes;
+    d["h2d_scales_idx_names"] = meta.h2d_scales_idx_names;
+    d["adjacent_cast_fp8_indices"] = meta.adjacent_cast_fp8_indices;
+    return d;
+  });
+  m.def(
+      "add_prebuilt_recipe",
+      [](uint64_t recipe_hash,
+         const std::string& parent_graph_name,
+         size_t expected_num_inputs,
+         size_t expected_storage_offsets_key,
+         size_t expected_perm_hash,
+         std::vector<size_t> outputs_order,
+         habana::graph::InputViewBaseSizes input_view_base_sizes,
+         habana::graph::H2dScalesIndicesNames h2d_scales_idx_names,
+         habana::AdjacentCastFp8Indices adjacent_cast_fp8_indices) -> py::object {
+        auto id = habana::graph::GraphStorage::get().add_prebuilt_recipe(
+            recipe_hash,
+            parent_graph_name,
+            expected_num_inputs,
+            expected_storage_offsets_key,
+            expected_perm_hash,
+            std::move(outputs_order),
+            std::move(input_view_base_sizes),
+            std::move(h2d_scales_idx_names),
+            std::move(adjacent_cast_fp8_indices));
+        if (!id.has_value()) {
+          return py::none();
+        }
+        return py::int_(*id);
+      },
+      py::arg("recipe_hash"),
+      py::arg("parent_graph_name"),
+      py::arg("expected_num_inputs"),
+      py::arg("expected_storage_offsets_key"),
+      py::arg("expected_perm_hash"),
+      py::arg("outputs_order"),
+      py::arg("input_view_base_sizes"),
+      py::arg("h2d_scales_idx_names"),
+      py::arg("adjacent_cast_fp8_indices"));
+  m.def("flush_recipe_disk_cache", []() {
+    habana::graph::GraphStorage::get().flush_recipe_disk_cache();
+  });
 }

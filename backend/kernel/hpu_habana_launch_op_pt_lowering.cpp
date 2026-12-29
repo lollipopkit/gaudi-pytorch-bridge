@@ -987,6 +987,7 @@ void habana::HabanaLaunchOpPT::StoreCompiledInformation(
     }
     auto rh = std::make_shared<RecipeHolder>(recipe_launcher_, rvs);
     HPUDeviceContext::recipe_cache().add(cur_rargpsh_, rh);
+    PublishRecipeMetadata(*rvs);
     PT_BRIDGE_DEBUG(
         "HabanaOp recipe cache :: adding new recipe to cache :: ", rvs->key);
   }

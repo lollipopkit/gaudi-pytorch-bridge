@@ -46,6 +46,10 @@ class DiskCache {
   DiskCache(const serialization::RecipeCacheConfig& recipe_cache_config);
   void Add(const RecipeHolder& val, const RecipeArgumentSpec& spec);
   std::shared_ptr<RecipeHolder> Find(const RecipeArgumentSpec& spec);
+  std::shared_ptr<RecipeHolder> FindByHash(size_t hash_code);
+  const std::string& get_cache_id_suffix() const {
+    return cache_id_suffix_;
+  }
   // in case RecipeValueSpec creation failed, DiskCache is leaving lock files on
   // disk. This ensures a cleanup.
   void flush();
@@ -64,10 +68,12 @@ class RecipeCacheLRU {
   }
 
   size_t get_length() {
-    return map_.size();
+    std::lock_guard<std::mutex> lg(mutex_);
+    return map_.size() + disk_hash_map_.size();
   }
 
-  const std::string& get_cache_path() const {
+  std::string get_cache_path() const {
+    std::lock_guard<std::mutex> lg(mutex_);
     return recipe_cache_config_.path();
   }
 
@@ -75,6 +81,19 @@ class RecipeCacheLRU {
     std::lock_guard<std::mutex> lg(mutex_);
     map_.clear();
     list_.clear();
+    hash_to_lru_it_.clear();
+    disk_hash_map_.clear();
+    disk_hash_list_.clear();
+  }
+
+  bool is_disk_cache_enabled() const {
+    std::lock_guard<std::mutex> lg(mutex_);
+    return disk_cache_ != nullptr;
+  }
+
+  std::string get_cache_id_suffix() const {
+    std::lock_guard<std::mutex> lg(mutex_);
+    return disk_cache_ ? disk_cache_->get_cache_id_suffix() : std::string{};
   }
 
   bool exists(std::shared_ptr<RecipeArgumentSpec>& key) {
@@ -93,6 +112,7 @@ class RecipeCacheLRU {
       std::shared_ptr<RecipeArgumentSpec>& key,
       std::shared_ptr<RecipeHolder>& val);
   std::shared_ptr<RecipeHolder> get(std::shared_ptr<RecipeArgumentSpec>& key);
+  std::shared_ptr<RecipeHolder> get_by_hash(size_t hash_code);
   dropped_recipe_t drop_lru();
   void remove_oldest();
   void ResetDiskCache();
@@ -124,24 +144,36 @@ class RecipeCacheLRU {
       std::shared_ptr<RecipeHolder>& val);
   void InitDiskCache();
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   static size_t max_size_;
   std::unique_ptr<DiskCache> disk_cache_;
   static const uint32_t default_host_memory_threshold = 90;
 
-  std::list<std::pair<
+  using LruList = std::list<std::pair<
       std::shared_ptr<RecipeArgumentSpec>,
-      std::shared_ptr<RecipeHolder>>>
-      list_;
+      std::shared_ptr<RecipeHolder>>>;
+  using DiskHashList =
+      std::list<std::pair<size_t, std::shared_ptr<RecipeHolder>>>;
+
+  LruList list_;
 
   std::unordered_map<
       std::shared_ptr<RecipeArgumentSpec>,
-      std::list<std::pair<
-          std::shared_ptr<RecipeArgumentSpec>,
-          std::shared_ptr<RecipeHolder>>>::iterator,
+      LruList::iterator,
       RecipeArgumentSpecHash,
       RecipeArgumentSpecEqual>
       map_;
+
+  // Secondary index by RecipeArgumentSpec::hashCode() pointing into list_
+  // so get_by_hash() refreshes LRU recency without duplicating ownership.
+  std::unordered_map<size_t, LruList::iterator> hash_to_lru_it_;
+
+  // LRU-managed storage for recipes deserialized directly by hash_code via
+  // DiskCache::FindByHash() (FX frontend cache cold-start path). Owned by
+  // RecipeCacheLRU so HPUDeviceContextImpl::Finish() and recipe_cache_clear()
+  // release them cleanly before device teardown.
+  DiskHashList disk_hash_list_;
+  std::unordered_map<size_t, DiskHashList::iterator> disk_hash_map_;
 
   serialization::RecipeCacheConfig recipe_cache_config_;
 };

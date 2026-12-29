@@ -31,6 +31,10 @@ namespace habana::backend {
  */
 bool H2dScalesCache::CreateH2dScales() {
   PT_EAGER_TRACE;
+  std::lock_guard<std::mutex> lg(init_mutex_);
+  if (initialized_) {
+    return true;
+  }
   const auto is_gaudi2 =
       habana::HPUDeviceContext::get_device().type() == synDeviceGaudi2;
   static constexpr int default_bias = 7;
@@ -55,13 +59,11 @@ bool H2dScalesCache::CreateH2dScales() {
   device.get_host_memory().uncached_malloc(&alloc_pointer, h2d_memory_required);
   void* h2d_pointer{alloc_pointer};
 
-  // Stores vector of preallocated H2D tensors and the idx of tensor that should
-  // be used next, for each possible hw-aligned scale value. If necessary, new
-  // H2D tensors are added to vector in runtime. After mark_step, indices are
-  // updated, so all newly allocated tensors are available to pick. For now we
-  // preallocate one H2D tensor for each scale value, but if experiments prove
-  // more is needed, it will be increased in future.
-  auto insert_scales_into_map = [this, &alloc_pointer, &h2d_pointer](
+  // Stage into a local map for strong exception safety: if any scale creation
+  // throws, staged entries are destroyed cleanly (freeing the host chunk if
+  // adopted) while h2d_scales_map_ remains empty and initialized_ stays false.
+  decltype(h2d_scales_map_) staged_map;
+  auto insert_scales_into_map = [&staged_map, &alloc_pointer, &h2d_pointer](
                                     const double scale_value,
                                     void* scale_ptr,
                                     const at::ScalarType dtype) {
@@ -69,21 +71,31 @@ bool H2dScalesCache::CreateH2dScales() {
     ScalesIdxPair scales_and_idx{
         {CreateH2dTensorScale(scale_ptr, dtype, &alloc_pointer, &h2d_pointer)},
         0};
-    h2d_scales_map_.emplace(std::move(key), std::move(scales_and_idx));
+    staged_map.emplace(std::move(key), std::move(scales_and_idx));
   };
 
-  for (const auto bias : biases) {
-    // NOLINTNEXTLINE(readability-magic-numbers)
-    double scale_f64 = std::pow(2.0, default_bias - bias);
-    auto scale_f32 = static_cast<float>(scale_f64);
+  try {
+    for (const auto bias : biases) {
+      // NOLINTNEXTLINE(readability-magic-numbers)
+      double scale_f64 = std::pow(2.0, default_bias - bias);
+      auto scale_f32 = static_cast<float>(scale_f64);
 
-    // at::BFloat16 is stored internally in uint16_t.
-    auto scale_bf16 = at::BFloat16(scale_f32);
+      // at::BFloat16 is stored internally in uint16_t.
+      auto scale_bf16 = at::BFloat16(scale_f32);
 
-    insert_scales_into_map(scale_f64, &scale_f32, at::ScalarType::Float);
-    insert_scales_into_map(scale_f64, &scale_bf16, at::ScalarType::BFloat16);
+      insert_scales_into_map(scale_f64, &scale_f32, at::ScalarType::Float);
+      insert_scales_into_map(scale_f64, &scale_bf16, at::ScalarType::BFloat16);
+    }
+  } catch (...) {
+    if (staged_map.empty() && h2d_pointer == alloc_pointer &&
+        alloc_pointer != nullptr) {
+      device.get_host_memory().uncached_free(alloc_pointer);
+    }
+    throw;
   }
 
+  h2d_scales_map_ = std::move(staged_map);
+  initialized_ = true;
   return true;
 }
 

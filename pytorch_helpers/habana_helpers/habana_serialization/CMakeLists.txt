@@ -29,7 +29,7 @@ target_compile_features(habana_serialization PUBLIC cxx_std_20)
 
 target_include_directories(
   habana_serialization
-  PRIVATE include/habana_serialization/ ${PROJECT_SOURCE_DIR}/pytorch_helpers ${CMAKE_BINARY_DIR}
+  PRIVATE include/habana_serialization/ ${PROJECT_SOURCE_DIR}/pytorch_helpers ${CMAKE_BINARY_DIR} ${xxhash_SOURCE_DIR}
   PUBLIC include/ ${PROJECT_SOURCE_DIR})
 target_include_directories(habana_serialization SYSTEM PUBLIC $<TARGET_PROPERTY:Synapse,INTERFACE_INCLUDE_DIRECTORIES>)
 

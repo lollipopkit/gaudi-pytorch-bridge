@@ -15,6 +15,7 @@
 
 import copy
 import os
+from typing import Any
 from unittest import mock
 
 import functorch
@@ -31,6 +32,10 @@ import torch
 from torch._dynamo.utils import detect_fake_mode
 
 from .freezing_passes import freeze
+from .fx_frontend_cache import (
+    attach_fx_frontend_cache_saver,
+    try_lookup_fx_frontend_cache,
+)
 from .internal import (
     optimize_post_partitioner,
     optimize_pre_partitioner,
@@ -229,43 +234,112 @@ def hpu_compiler_inner(
 
         hpu_recursive_joint_graph_passes(graph_module)
 
+    has_flex_attention = False
     if hpu_backend_config.enable_flex_attention:
         from habana_frameworks.torch.dynamo.compile_backend.flex_attention import (
             hpu_flex_attention_passes,
         )
 
-        hpu_flex_attention_passes(graph_module, example_inputs, is_training, is_backward)
+        flex_targets = (
+            getattr(torch.ops.higher_order, "flex_attention", None),
+            getattr(torch.ops.higher_order, "flex_attention_backward", None),
+        )
+        has_flex_attention = any(
+            n.op == "call_function" and n.target in flex_targets for n in graph_module.graph.nodes
+        )
+        if has_flex_attention:
+            hpu_flex_attention_passes(graph_module, example_inputs, is_training, is_backward)
 
-    graph_name = _gen_graph_name()
+    def _compile_standard(gm: torch.fx.GraphModule, ex_inputs: list[Any], fx_ctx):
+        graph_name = _gen_graph_name()
 
-    if hpu_backend_config.dump_graph_repro:
-        store_fx_graph_as_code(
+        if hpu_backend_config.dump_graph_repro:
+            store_fx_graph_as_code(
+                gm,
+                ex_inputs,
+                graph_name,
+                options=map_hpu_backend_config_snapshot_to_dict(hpu_backend_config),
+            )
+        # Perform optimizations on a graph before running passes for preparing the partitioner.
+        optimize_pre_placement(gm, graph_name, ex_inputs, is_training, is_backward)
+
+        # Perform optimizations on a graph before the partitioner.
+        optimize_pre_partitioner(gm, graph_name, ex_inputs, is_training, is_backward)
+
+        # Partition the module based on propagated device placement data.
+        partition_module(gm, graph_name, ex_inputs, is_training, is_backward)
+
+        # Perform optimizations on a graph after the partitioner.
+        optimize_post_partitioner(gm, graph_name, ex_inputs, is_training, is_backward)
+
+        attach_fx_frontend_cache_saver(gm, fx_ctx)
+
+        # Return the module in boxed format required by AOT Autograd.
+        if not hpu_backend_config.use_boxed_input:
+            boxed_fn = functorch.compile.make_boxed_func(gm.forward)
+        else:
+
+            def boxed_fn(args: list):
+                return gm.forward(args)
+
+            boxed_fn._boxed_call = True
+        return boxed_fn
+
+    fx_cache_ctx = None
+    if not has_flex_attention and not size_sources:
+
+        def _fallback_compile(runtime_args: list[Any]):
+            import copy
+
+            from torch._subclasses.fake_tensor import FakeTensorMode
+
+            gm_copy = copy.deepcopy(graph_module)
+            with torch.inference_mode(False), torch.no_grad():
+                with FakeTensorMode():
+                    storage_bufs: dict[tuple[str, int | None, int, int], torch.Tensor] = {}
+                    fake_args = []
+                    for a in runtime_args:
+                        if not isinstance(a, torch.Tensor):
+                            fake_args.append(a)
+                            continue
+                        st = a.untyped_storage()
+                        st_ptr = st.data_ptr()
+                        st_nbytes = st.nbytes()
+                        es = a.element_size()
+                        if st_ptr != 0 and st_nbytes > 0 and es > 0 and st_nbytes % es == 0:
+                            skey = (a.device.type, a.device.index, st_ptr, st_nbytes)
+                            base = storage_bufs.get(skey)
+                            if base is None:
+                                base = torch.empty((st_nbytes,), dtype=torch.uint8, device=a.device)
+                                storage_bufs[skey] = base
+                            fake_args.append(
+                                base.view(a.dtype).as_strided(
+                                    a.shape, a.stride(), a.storage_offset()
+                                )
+                            )
+                        else:
+                            fake_args.append(
+                                torch.empty_strided(
+                                    a.shape,
+                                    a.stride(),
+                                    dtype=a.dtype,
+                                    device=a.device,
+                                    requires_grad=False,
+                                )
+                            )
+                return _compile_standard(gm_copy, fake_args, None)
+
+        cached_fn, fx_cache_ctx = try_lookup_fx_frontend_cache(
             graph_module,
             example_inputs,
-            graph_name,
-            options=map_hpu_backend_config_snapshot_to_dict(hpu_backend_config),
+            is_training,
+            is_backward,
+            fallback_compile_fn=_fallback_compile,
         )
-    # Perform optimizations on a graph before running passes for preparing the partitioner.
-    optimize_pre_placement(graph_module, graph_name, example_inputs, is_training, is_backward)
+        if cached_fn is not None:
+            return cached_fn
 
-    # Perform optimizations on a graph before the partitioner.
-    optimize_pre_partitioner(graph_module, graph_name, example_inputs, is_training, is_backward)
-
-    # Partition the module based on propagated device placement data.
-    partition_module(graph_module, graph_name, example_inputs, is_training, is_backward)
-
-    # Perform optimizations on a graph after the partitioner.
-    optimize_post_partitioner(graph_module, graph_name, example_inputs, is_training, is_backward)
-
-    # Return the module in boxed format required by AOT Autograd.
-    if not hpu_backend_config.use_boxed_input:
-        boxed_function = functorch.compile.make_boxed_func(graph_module.forward)
-    else:
-
-        def boxed_function(args: list):
-            return graph_module.forward(args)
-
-        boxed_function._boxed_call = True
+    boxed_function = _compile_standard(graph_module, example_inputs, fx_cache_ctx)
 
     if not size_sources:
         return boxed_function

@@ -93,18 +93,27 @@ CacheFileHandler::CacheFileHandler(const RecipeCacheConfig& recipe_cache_config)
   if (recipe_cache_config.delete_on_init()) {
     if (local_rank == 0) {
       try {
-        auto de = std::filesystem::directory_iterator{dir_path};
-        while (de != std::filesystem::end(de)) {
-          PT_HABHELPER_DEBUG(
-              CACHEFILE_LOG,
-              "Cleaning: ",
-              Logger::_str_wrapper(de->path()),
-              ", Rank: ",
-              getRank());
-          std::filesystem::remove(de->path());
-          de++;
+        for (const auto& entry : std::filesystem::directory_iterator{dir_path}) {
+          try {
+            PT_HABHELPER_DEBUG(
+                CACHEFILE_LOG,
+                "Cleaning: ",
+                Logger::_str_wrapper(entry.path()),
+                ", Rank: ",
+                getRank());
+            std::filesystem::remove_all(entry.path());
+          } catch (const std::filesystem::filesystem_error& entry_err) {
+            PT_HABHELPER_DEBUG(
+                CACHEFILE_LOG,
+                "Exception in cache entry removal on init (",
+                Logger::_str_wrapper(entry.path()),
+                "): ",
+                entry_err.what(),
+                ", Rank: ",
+                getRank());
+          }
         }
-      } catch (std::filesystem::filesystem_error& err) {
+      } catch (const std::filesystem::filesystem_error& err) {
         PT_HABHELPER_DEBUG(
             CACHEFILE_LOG,
             "Exception in cache removal on init, Please delete manually: ",

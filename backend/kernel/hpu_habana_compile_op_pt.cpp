@@ -29,9 +29,12 @@ void CompileSynapseTaskWrapper(
     absl::AnyInvocable<void(habana::HabanaLaunchOpPT&)>&& func) {
   auto& device = habana::HPUDeviceContext::get_device();
   uint64_t device_queue_length = device.get_active_recipe_counter().get_count();
+  const auto& op_name = launch_op.get_jit_graph_and_meta_data()
+      ? launch_op.get_jit_graph_and_meta_data()->GetOpOrGraphName()
+      : launch_op.GetOpOrGraphName();
   LOP::ScopeEvent scope_event(
       "EagerCompileTask()",
-      launch_op.get_jit_graph_and_meta_data()->GetOpOrGraphName(),
+      op_name,
       LOP::PipelineStageID::PIPELINE_STAGE_COMPILE_ID,
       launch_op.get_graph_key(),
       launch_op.get_jit_graph_cache_hit_count(),

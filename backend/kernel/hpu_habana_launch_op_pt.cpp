@@ -179,6 +179,53 @@ void LoweringTask(
     HPUDeviceContext::compile_thread_pool().waitWorkComplete();
   }
 }
+
+void LoweringTaskPrebuilt(
+    std::unique_ptr<habana::HabanaLaunchOpPT>&& launch_op,
+    torch::jit::Stack& stack,
+    std::optional<std::vector<at::Tensor>> allocated_outputs) {
+  PipelineCall pipeline_call;
+  bool sync_with_compile_stage = !launch_op->is_pipeline_enabled();
+
+  launch_op->run_prebuilt(stack, std::move(allocated_outputs), pipeline_call);
+
+  if (!pipeline_call.is_called()) {
+    return;
+  }
+
+  const auto opname = launch_op->GetOpOrGraphName();
+  const auto graph_key = launch_op->get_graph_key();
+  LOP::emit_event_fast(
+      true,
+      "PipelineQueueWaitTime",
+      opname,
+      LOP::PipelineStageID::PIPELINE_STAGE_LOWERING_ID,
+      HPUDeviceContext::lowering_thread().get_active_task_count());
+
+  eager::PipelineTaskLowering(
+      std::move(launch_op),
+      [compile_task = std::move(pipeline_call.get_compile_task())](
+          std::unique_ptr<habana::HabanaLaunchOpPT>& launch_op) mutable {
+        CompileSynapseTaskWrapper(*launch_op, std::move(compile_task));
+      },
+      [execute_task = std::move(pipeline_call.get_execute_task())](
+          std::unique_ptr<habana::HabanaLaunchOpPT>& launch_op) mutable {
+        ExecuteSynapseTaskWrapper(*launch_op, std::move(execute_task));
+      });
+
+  LOP::emit_event_fast(
+      false,
+      "PipelineQueueWaitTime",
+      opname,
+      LOP::PipelineStageID::PIPELINE_STAGE_LOWERING_ID,
+      HPUDeviceContext::lowering_thread().get_active_task_count(),
+      graph_key,
+      0);
+
+  if (sync_with_compile_stage) {
+    HPUDeviceContext::compile_thread_pool().waitWorkComplete();
+  }
+}
 } // namespace HabanaLaunchOpPipeline
 
 namespace HabanaLaunchOpUtils {
@@ -315,6 +362,30 @@ HabanaLaunchOpPT::HabanaLaunchOpPT(
         optimized_jit_graph_and_meta_data->get_maybe_static_recipe();
     curr_symval_hash_ =
         optimized_jit_graph_and_meta_data->get_curr_symval_hash();
+  }
+}
+
+HabanaLaunchOpPT::HabanaLaunchOpPT(
+    std::shared_ptr<RecipeHolder> prebuilt_recipe_holder,
+    size_t prebuilt_recipe_hash,
+    std::string name,
+    size_t graph_index,
+    c10::hpu::HPUStream stream,
+    bool is_pipeline_supported)
+    : hpu_stream_(stream),
+      name_(std::move(name)),
+      graph_index_(graph_index),
+      graph_key_(prebuilt_recipe_hash),
+      use_persistent_tensors_{GET_ENV_FLAG_NEW(HABANA_USE_PERSISTENT_TENSOR)},
+      enable_caching_(true),
+      enable_graph_caching_(true),
+      enable_pipeline_(is_pipeline_supported),
+      execution_mode_(habana_helpers::HabanaFrontendTypes::COMPILE),
+      prebuilt_recipe_holder_(std::move(prebuilt_recipe_holder)),
+      prebuilt_recipe_hash_(prebuilt_recipe_hash) {
+  syn_graph_name_ = name_ + '_' + std::to_string(graph_index_);
+  if (syn_graph_name_.find("_jit") != std::string::npos) {
+    syn_graph_name_.replace(syn_graph_name_.find("jit"), 3, "syn");
   }
 }
 
@@ -4227,12 +4298,17 @@ void HabanaLaunchOpPT::EvictSynapseRecipe(size_t& dsi_bucket_id) {
       auto& dropped_arg = dropped_recipe->first;
       auto& dropped_val = dropped_recipe->second;
       // Update the eviction threshold left after removing this recipe
-      eviction_threshold_left -=
-          dropped_val->rl_->recipe_->get_recipe_host_mem_size();
-      auto dropped_dbi = DynamicBucketInfoMap::get_instance().get(dropped_arg);
-      if (dropped_dbi != nullptr) {
-        static_cast<void>(dsi_bucket_id);
-        dropped_dbi->ResetSynapseRecipePtr(dropped_val->rvs_);
+      if (dropped_val && dropped_val->rl_ && dropped_val->rl_->recipe_) {
+        eviction_threshold_left -=
+            dropped_val->rl_->recipe_->get_recipe_host_mem_size();
+      }
+      if (dropped_arg != nullptr) {
+        auto dropped_dbi =
+            DynamicBucketInfoMap::get_instance().get(dropped_arg);
+        if (dropped_dbi != nullptr) {
+          static_cast<void>(dsi_bucket_id);
+          dropped_dbi->ResetSynapseRecipePtr(dropped_val->rvs_);
+        }
       }
     }
     // Call TcMalloc extension to release memory
@@ -5024,6 +5100,130 @@ void HabanaLaunchOpPT::ExecuteSynapseCache() {
   PT_BRIDGE_END;
 }
 
+void HabanaLaunchOpPT::PublishRecipeMetadata(const RecipeValueSpec& rvs) {
+  if (!launch_info_out_ || !cur_rargpsh_ || refine_ds_enabled_ ||
+      rvs.dynamic_graph) {
+    return;
+  }
+  // Distinguish external input storage aliasing (unsafe for prebuilt replay,
+  // since PrebuiltGraphExec enforces distinct external HPU storages) from
+  // internal graph in-place/view duplicates (rvs.num_induplicates > 0 when all
+  // external inputs have distinct storages, e.g., KV-cache / conv-state
+  // in-place updates, which update_patching_table replays cleanly via
+  // parent_index).
+  size_t external_aliased_inputs = 0;
+  {
+    std::unordered_set<const void*> seen_storages;
+    seen_storages.reserve(input_refs_.size());
+    auto check_tensor = [&](const at::Tensor& t) {
+      if (t.device().type() != c10::DeviceType::HPU) {
+        return;
+      }
+      const void* storage_ptr = t.storage().data_ptr().get();
+      if (storage_ptr != nullptr && !seen_storages.insert(storage_ptr).second) {
+        external_aliased_inputs++;
+      }
+    };
+    for (const auto& iv : input_refs_) {
+      if (iv.isTensor()) {
+        check_tensor(iv.toTensor());
+      } else if (iv.isTensorList()) {
+        for (const auto& t : iv.toTensorList()) {
+          check_tensor(t);
+        }
+      }
+    }
+  }
+
+  std::lock_guard<std::mutex> lg(launch_info_out_->mu);
+  if (launch_info_out_->ready) {
+    // Latch-once: if a subsequent launch on the same GraphExec produces a
+    // different recipe hash or invariants, invalidate the latched metadata so
+    // deferred cluster cache flushes never poison an earlier key.
+    if (launch_info_out_->recipe_hash != cur_rargpsh_->hashCode() ||
+        launch_info_out_->has_const_inputs != captured_has_const_inputs_ ||
+        launch_info_out_->perm_hash != graph_perm_hash_ ||
+        launch_info_out_->rvs_num_outputs != rvs.num_outputs ||
+        launch_info_out_->rvs_aten_output_num != rvs.get_aten_output_num() ||
+        launch_info_out_->rvs_num_induplicates != external_aliased_inputs) {
+      launch_info_out_->recipe_hash = 0;
+    }
+    return;
+  }
+  launch_info_out_->recipe_hash = cur_rargpsh_->hashCode();
+  launch_info_out_->has_const_inputs = captured_has_const_inputs_;
+  launch_info_out_->perm_hash = graph_perm_hash_;
+  launch_info_out_->rvs_num_outputs = rvs.num_outputs;
+  launch_info_out_->rvs_aten_output_num = rvs.get_aten_output_num();
+  launch_info_out_->rvs_num_induplicates = external_aliased_inputs;
+  launch_info_out_->ready = true;
+}
+
+void HabanaLaunchOpPT::ExecuteSynapseCachePrebuilt() {
+  PT_BRIDGE_BEGIN;
+  if (!dry_run_) {
+    recipe_launcher_->Launch(
+        hpu_stream_,
+        input_refs_,
+        intermediate_tensors_ptr_sh_,
+        aten_outputs_,
+        syn_launch_info_,
+        external_tensor_info_indexes_,
+        dma_inputs_);
+  }
+  if (!enable_pipeline_) {
+    UpdateRecipeOutputs();
+  }
+  PT_BRIDGE_DEBUG("Returning prebuilt cached recipe : ", prebuilt_recipe_hash_);
+  ClearStatics();
+  PT_BRIDGE_END;
+}
+
+void HabanaLaunchOpPT::run_prebuilt(
+    torch::jit::Stack& stack,
+    std::optional<std::vector<at::Tensor>> allocated_outputs,
+    HabanaLaunchOpPipeline::PipelineCallBase& pipeline_execution) {
+  PT_BRIDGE_BEGIN_WITH_INDEX(debug_id_);
+  HABANA_ASSERT(
+      prebuilt_recipe_holder_ != nullptr &&
+          prebuilt_recipe_holder_->rvs_ != nullptr &&
+          prebuilt_recipe_holder_->rl_ != nullptr,
+      "Prebuilt recipe holder is null");
+
+  num_inputs_ = stack.size();
+  num_tensor_inputs_ = 0;
+  input_refs_ = torch::jit::last(stack, num_inputs_);
+  for (const auto& input : input_refs_) {
+    if (input.isTensor()) {
+      HABANA_ASSERT(
+          input.toTensor().device().type() == c10::DeviceType::HPU,
+          "Habana Fusion prebuilt launch needs all tensors to be in HPU");
+    }
+  }
+  CopyInputStack(stack);
+  allocated_outputs_ = std::move(allocated_outputs);
+  dry_run_ = false;
+
+  recipe_launcher_ = prebuilt_recipe_holder_->rl_;
+  auto& rvs = *prebuilt_recipe_holder_->rvs_;
+  emitCacheEvent(
+      habana_helpers::EventDispatcher::Topic::CACHE_HIT,
+      std::to_string(prebuilt_recipe_hash_));
+  rvs.update_hit_count();
+
+  UpdatePatchingInformation(rvs, !recipe_launcher_->recipe_);
+
+  if (!enable_pipeline_) {
+    ExecuteSynapseCachePrebuilt();
+  } else {
+    pipeline_execution.execute(
+        nullptr, [](habana::HabanaLaunchOpPT& launch_op) {
+          launch_op.ExecuteSynapseCachePrebuilt();
+        });
+  }
+  PT_BRIDGE_END;
+}
+
 void HabanaLaunchOpPT::DumpStaticCompilationStatistics(
     size_t graph_key_with_perm,
     bool is_compile) {
@@ -5232,6 +5432,17 @@ void HabanaLaunchOpPT::run(
 
   // eager and graph recipe caching :: begin
   if (enable_caching_ && maybe_static_recipe_) {
+    if (launch_info_out_ && cur_rargpsh_ && !refine_ds_enabled_) {
+      bool any_const = false;
+      for (const auto& ivpsh : pt_stack_sh_) {
+        if (ivpsh && ivpsh->isTensor() &&
+            habana::is_tensor_const_with_valid_const_id(ivpsh->toTensor())) {
+          any_const = true;
+          break;
+        }
+      }
+      captured_has_const_inputs_ = any_const;
+    }
     HABANA_ASSERT(
         enable_graph_caching_ || enable_eager_caching_,
         " something went wrong! either eager or graph recipe caching should be enabled");
@@ -5251,6 +5462,7 @@ void HabanaLaunchOpPT::run(
     if (ABSL_PREDICT_TRUE(recipe_holder)) {
       recipe_launcher_ = recipe_holder->rl_;
       auto& rvs = *recipe_holder->rvs_;
+      PublishRecipeMetadata(rvs);
       emitCacheEvent(
           habana_helpers::EventDispatcher::Topic::CACHE_HIT,
           std::to_string(cur_rargpsh_->hashCode()));
