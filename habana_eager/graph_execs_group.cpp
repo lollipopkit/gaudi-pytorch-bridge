@@ -12,11 +12,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cmath>
+#include <cstring>
+
 // clang-format off
-#include <unordered_set>
 #include "backend/backend_meta.h"
 #include "backend/habana_device/HPUStream.h"
 #include "backend/habana_device/hpu_cached_devices.h"
+#include "backend/helpers/flat_ptr_set.h"
 #include "backend/jit_graph_cache.h"
 #include "backend/kernel/hpu_habana_launch_op_pt.h"
 #include "backend/kernel/hpu_recipe_cache.h"
@@ -67,7 +70,7 @@ size_t GraphExecsGroup::generate_graph_index() {
 void GraphExecsGroup::CopyGraphAndEmplace(size_t key) {
   auto graph_copy = m_original_graph->copy();
 
-  m_graph_exec_storage.emplace(
+  auto [it, inserted] = m_graph_exec_storage.emplace(
       std::piecewise_construct,
       std::forward_as_tuple(key),
       std::forward_as_tuple(
@@ -83,6 +86,9 @@ void GraphExecsGroup::CopyGraphAndEmplace(size_t key) {
           m_const_indexes,
           m_has_dynamic_marked_tensors,
           m_is_reusable));
+  if (inserted && m_metadata_frozen) {
+    it->second.FreezeRecipeMetadata();
+  }
 }
 
 PrebuiltGraphExec::PrebuiltGraphExec(
@@ -95,7 +101,8 @@ PrebuiltGraphExec::PrebuiltGraphExec(
     std::vector<size_t> outputs_order,
     InputViewBaseSizes input_view_base_sizes,
     H2dScalesIndicesNames h2d_scales_idx_names,
-    AdjacentCastFp8Indices adjacent_cast_fp8_indices)
+    AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+    std::optional<PrebuiltRuntimeSig> runtime_sig)
     : m_graph_index(graph_index),
       m_recipe_holder_weak(recipe_holder),
       m_recipe_hash(recipe_hash),
@@ -105,7 +112,8 @@ PrebuiltGraphExec::PrebuiltGraphExec(
       m_outputs_order(std::move(outputs_order)),
       m_input_view_base_sizes(std::move(input_view_base_sizes)),
       m_h2d_scales_idx_names(std::move(h2d_scales_idx_names)),
-      m_adjacent_cast_fp8_indices(std::move(adjacent_cast_fp8_indices)) {
+      m_adjacent_cast_fp8_indices(std::move(adjacent_cast_fp8_indices)),
+      m_runtime_sig(std::move(runtime_sig)) {
   if (auto pos = m_graph_name.find("_fx"); pos != std::string::npos) {
     m_graph_name.replace(pos + 1, 2, "jit");
   }
@@ -151,6 +159,101 @@ torch::jit::Stack PrebuiltGraphExec::launch(
     throw PrebuiltGuardMismatchError("PrebuiltGraphExec output count mismatch");
   }
 
+  if (m_runtime_sig.has_value()) {
+    const auto& sig = *m_runtime_sig;
+    const size_t n_in = sig.inputs.size();
+    if (C10_UNLIKELY(stack.size() != n_in)) {
+      throw PrebuiltGuardMismatchError(
+          "PrebuiltGraphExec runtime input count mismatch");
+    }
+    for (size_t i = 0; i < n_in; ++i) {
+      const auto& exp = sig.inputs[i];
+      const auto& iv = stack[i];
+      switch (exp.kind) {
+        case PrebuiltInputExpectation::Kind::Tensor: {
+          if (C10_UNLIKELY(!iv.isTensor())) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec expected tensor input");
+          }
+          const auto& t = iv.toTensor();
+          if (C10_UNLIKELY(
+                  !t.defined() ||
+                  t.layout() != c10::kStrided ||
+                  t.scalar_type() != exp.dtype ||
+                  t.storage_offset() != exp.storage_offset ||
+                  t.device().type() != exp.device_type ||
+                  t.device().index() != exp.device_index ||
+                  t.sizes() != at::IntArrayRef(exp.sizes) ||
+                  t.strides() != at::IntArrayRef(exp.strides))) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec input tensor geometry/dtype/device mismatch");
+          }
+          break;
+        }
+        case PrebuiltInputExpectation::Kind::None:
+          if (C10_UNLIKELY(!iv.isNone())) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec expected None input");
+          }
+          break;
+        case PrebuiltInputExpectation::Kind::Bool:
+          if (C10_UNLIKELY(!iv.isBool() || iv.toBool() != exp.bool_val)) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec bool scalar input mismatch");
+          }
+          break;
+        case PrebuiltInputExpectation::Kind::Int:
+          if (C10_UNLIKELY(!iv.isInt() || iv.toInt() != exp.int_val)) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec int scalar input mismatch");
+          }
+          break;
+        case PrebuiltInputExpectation::Kind::Double: {
+          if (C10_UNLIKELY(!iv.isDouble())) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec float scalar input mismatch");
+          }
+          const double v = iv.toDouble();
+          if (C10_UNLIKELY(
+                  std::isnan(v) ||
+                  std::memcmp(&v, &exp.double_val, sizeof(double)) != 0)) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec float scalar input mismatch");
+          }
+          break;
+        }
+        case PrebuiltInputExpectation::Kind::String:
+          if (C10_UNLIKELY(!iv.isString() || iv.toStringRef() != exp.str_val)) {
+            throw PrebuiltGuardMismatchError(
+                "PrebuiltGraphExec string input mismatch");
+          }
+          break;
+      }
+    }
+    if (!sig.outputs.empty()) {
+      const size_t n_out = sig.outputs.size();
+      if (C10_UNLIKELY(outputs.size() != n_out)) {
+        throw PrebuiltGuardMismatchError(
+            "PrebuiltGraphExec runtime output count mismatch");
+      }
+      for (size_t j = 0; j < n_out; ++j) {
+        const auto& exp = sig.outputs[j];
+        const auto& o = outputs[j];
+        if (C10_UNLIKELY(
+                !o.defined() ||
+                o.layout() != c10::kStrided ||
+                o.scalar_type() != exp.dtype ||
+                o.device().type() != exp.device_type ||
+                o.device().index() != exp.device_index ||
+                o.sizes() != at::IntArrayRef(exp.sizes) ||
+                o.strides() != at::IntArrayRef(exp.strides))) {
+          throw PrebuiltGuardMismatchError(
+              "PrebuiltGraphExec output tensor geometry/dtype/device mismatch");
+        }
+      }
+    }
+  }
+
   auto recipe_holder = m_recipe_holder_weak.lock();
   if (!recipe_holder) {
     recipe_holder = HPUDeviceContext::recipe_cache().get_by_hash(
@@ -162,31 +265,74 @@ torch::jit::Stack PrebuiltGraphExec::launch(
     m_recipe_holder_weak = recipe_holder;
   }
 
+  // In non-pipelined mode, drain any pending lowering work before inspecting
+  // storage metadata so producer-materialized memory permutations are visible.
+  if (!m_is_pipeline_supported) {
+    habana::eager::JoinPendingPipelineThreads();
+  }
+
   torch::jit::Stack backend_inputs =
       habana::eager::convert_ivalues_to_backend_tensors(stack);
 
-  // Guard runtime invariants before dispatching to lowering thread:
-  // 1) No const-section HPU inputs (which require ConstantInformation sync).
-  // 2) No unexpected input storage aliasing (compile-time rejected duplicates).
-  // 3) Matching base tensor sizes for any lowered input views.
-  std::unordered_set<const void*> seen_storages;
-  seen_storages.reserve(backend_inputs.size());
-  for (const auto& iv : backend_inputs) {
-    if (!iv.isTensor()) {
+  // Guard runtime invariants in a single cache-hot pass before dispatching to
+  // the lowering thread:
+  // 1) No const-section HPU inputs (direct backend_meta read, zero alloc).
+  // 2) No unexpected HPU input storage aliasing (zero-alloc FlatPtrSet).
+  // 3) Matching HPU memory permutation hash (zero-copy direct read).
+  thread_local habana::FlatPtrSet seen_storages;
+  seen_storages.reset(backend_inputs.size());
+  const bool check_const = habana_helpers::IsInferenceMode();
+  size_t perm_hash_code = 0;
+  for (size_t cnt = 0; cnt < backend_inputs.size(); ++cnt) {
+    const auto& iv = backend_inputs[cnt];
+    if (C10_UNLIKELY(!iv.isTensor())) {
       continue;
     }
     const auto& t = iv.toTensor();
-    if (t.device().type() != c10::DeviceType::HPU) {
+    if (C10_UNLIKELY(!t.defined())) {
       continue;
     }
-    if (habana::is_tensor_const_with_valid_const_id(t)) {
-      throw PrebuiltGuardMismatchError(
-          "PrebuiltGraphExec encountered const-marked HPU input");
-    }
-    const void* storage_ptr = t.storage().data_ptr().get();
-    if (storage_ptr != nullptr && !seen_storages.insert(storage_ptr).second) {
-      throw PrebuiltGuardMismatchError(
-          "PrebuiltGraphExec encountered aliased HPU input storage");
+    if (C10_LIKELY(t.device().type() == c10::DeviceType::HPU)) {
+      auto* impl = t.unsafeGetTensorImpl();
+      auto* tmeta = impl
+          ? reinterpret_cast<habana::TensorExtraMeta*>(impl->get_backend_meta())
+          : nullptr;
+      const bool is_shape = (tmeta != nullptr && tmeta->is_shape_tensor());
+      if (C10_UNLIKELY(
+              check_const && tmeta != nullptr && tmeta->is_const_tensor())) {
+        HABANA_ASSERT(
+            tmeta->has_valid_const_id(),
+            "Constant tensor does not have a valid constant id");
+        throw PrebuiltGuardMismatchError(
+            "PrebuiltGraphExec encountered const-marked HPU input");
+      }
+      if (C10_LIKELY(t.has_storage())) {
+        const void* storage_ptr = t.storage().data_ptr().get();
+        if (C10_UNLIKELY(
+                storage_ptr != nullptr && !seen_storages.insert(storage_ptr))) {
+          throw PrebuiltGuardMismatchError(
+              "PrebuiltGraphExec encountered aliased HPU input storage");
+        }
+        if (C10_LIKELY(!is_shape)) {
+          auto* smeta = habana::get_storage_extra_meta(t);
+          if (smeta != nullptr) {
+            const auto& permutation = smeta->get_memory_permutation();
+            const size_t perm_size = permutation.size();
+            if (C10_UNLIKELY(perm_size != 0U)) {
+              size_t perm_combined = perm_size;
+              perm_hash_code =
+                  at::hash_combine(perm_hash_code, static_cast<uint32_t>(cnt));
+              HABANA_ASSERT(perm_size < 8);
+              auto shift_perm = 0;
+              for (const auto& item : permutation) {
+                perm_combined |= (item << shift_perm);
+                shift_perm += 8;
+              }
+              perm_hash_code = at::hash_combine(perm_hash_code, perm_combined);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -208,9 +354,7 @@ torch::jit::Stack PrebuiltGraphExec::launch(
   // Catch any already-materialized HPU memory permutation mismatch on the main
   // thread before scheduling onto the lowering thread so Python can fall back
   // cleanly instead of hitting the lowering-thread guard.
-  if (habana::ComputePermutationHashCode(
-          torch::jit::last(backend_inputs, backend_inputs.size())) !=
-      m_expected_perm_hash) {
+  if (C10_UNLIKELY(perm_hash_code != m_expected_perm_hash)) {
     throw PrebuiltGuardMismatchError(
         "PrebuiltGraphExec HPU memory permutation mismatch");
   }
@@ -234,7 +378,6 @@ torch::jit::Stack PrebuiltGraphExec::launch(
     return {};
   }
 
-  habana::eager::JoinPendingPipelineThreads();
   std::optional<std::vector<at::Tensor>> maybe_backend_outputs;
   if (!backend_outputs.empty()) {
     maybe_backend_outputs = std::move(backend_outputs);
@@ -282,19 +425,24 @@ torch::jit::Stack PrebuiltGraphExec::LaunchPrebuilt(
     impl->set_sizes_contiguous(base_sizes_to_set);
   }
 
-  const size_t runtime_perm_hash = habana::ComputePermutationHashCode(
-      torch::jit::last(stack, stack.size()));
-  if (runtime_perm_hash != m_expected_perm_hash) {
-    if (!m_is_pipeline_supported) {
-      throw PrebuiltGuardMismatchError(
-          "PrebuiltGraphExec HPU memory permutation mismatch");
+  // Re-verify permutation hash on the lowering thread (where earlier pipelined
+  // producers may materialize permutations) or after view base-size rewrites
+  // (which switch storage extra meta lookup from view meta_map to base_meta).
+  if (m_is_pipeline_supported || !m_input_view_base_sizes.empty()) {
+    const size_t runtime_perm_hash = habana::ComputePermutationHashCode(
+        torch::jit::last(stack, stack.size()));
+    if (runtime_perm_hash != m_expected_perm_hash) {
+      if (!m_is_pipeline_supported) {
+        throw PrebuiltGuardMismatchError(
+            "PrebuiltGraphExec HPU memory permutation mismatch");
+      }
+      HABANA_ASSERT(
+          false,
+          "PrebuiltGraphExec HPU memory permutation mismatch: got ",
+          runtime_perm_hash,
+          ", expected ",
+          m_expected_perm_hash);
     }
-    HABANA_ASSERT(
-        false,
-        "PrebuiltGraphExec HPU memory permutation mismatch: got ",
-        runtime_perm_hash,
-        ", expected ",
-        m_expected_perm_hash);
   }
 
   try {
@@ -361,7 +509,8 @@ GraphExecsGroup::GraphExecsGroup(
     std::vector<size_t> outputs_order,
     InputViewBaseSizes input_view_base_sizes,
     H2dScalesIndicesNames h2d_scales_idx_names,
-    AdjacentCastFp8Indices adjacent_cast_fp8_indices)
+    AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+    std::optional<PrebuiltRuntimeSig> runtime_sig)
     : m_graph_group_index(recipe_id),
       m_parent_graph_name(parent_graph_name),
       m_graphs_group_name("graphs_group_" + std::to_string(recipe_id)),
@@ -379,7 +528,8 @@ GraphExecsGroup::GraphExecsGroup(
           std::move(outputs_order),
           std::move(input_view_base_sizes),
           std::move(h2d_scales_idx_names),
-          std::move(adjacent_cast_fp8_indices))),
+          std::move(adjacent_cast_fp8_indices),
+          std::move(runtime_sig))),
       m_primary_key(expected_storage_offsets_key) {}
 
 GraphExecsGroup::GraphExecsGroup(
@@ -425,10 +575,12 @@ torch::jit::Stack GraphExecsGroup::launch(
   PT_EAGER_TRACE_WITH_NAME(m_graphs_group_name);
 
   if (m_prebuilt_exec) {
-    const auto key = generate_key(stack);
-    if (key != m_primary_key) {
-      throw PrebuiltGuardMismatchError(
-          "PrebuiltGraphExec storage offset key mismatch");
+    if (!m_prebuilt_exec->has_runtime_sig()) {
+      const auto key = generate_key(stack);
+      if (key != m_primary_key) {
+        throw PrebuiltGuardMismatchError(
+            "PrebuiltGraphExec storage offset key mismatch");
+      }
     }
     return m_prebuilt_exec->launch(m_prebuilt_exec, stack, outputs);
   }
@@ -455,6 +607,13 @@ CompiledRecipeMetadata GraphExecsGroup::GetCompiledMetadata() const {
     return {};
   }
   return it->second.GetCompiledMetadata(m_primary_key);
+}
+
+void GraphExecsGroup::FreezeRecipeMetadata() {
+  m_metadata_frozen = true;
+  for (auto& pair : m_graph_exec_storage) {
+    pair.second.FreezeRecipeMetadata();
+  }
 }
 
 void GraphExecsGroup::ResetSeed() {

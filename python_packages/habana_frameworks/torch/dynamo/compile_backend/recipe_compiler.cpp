@@ -16,6 +16,7 @@
 #include <pybind11/stl.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/extension.h>
+#include <cmath>
 #include <string>
 #include "backend/habana_device/HPUAllocator.h"
 #include "backend/helpers/tensor_utils.h"
@@ -129,6 +130,134 @@ std::vector<at::Tensor> batch_empty(const std::vector<EmptyBatchData>& batch) {
     }
   }
   return result;
+}
+
+bool resolve_tensor_device_and_check_static(
+    PyObject* item,
+    const at::Tensor& t,
+    c10::Device& out_dev) {
+  if (!t.defined() || t.layout() != c10::kStrided ||
+      t.unsafeGetTensorImpl()->has_symbolic_sizes_strides()) {
+    return false;
+  }
+  c10::Device dev = t.device();
+  if (dev.type() == c10::DeviceType::Meta) {
+    PyObject* py_dev = PyObject_GetAttrString(item, "device");
+    if (!py_dev) {
+      PyErr_Clear();
+      return false;
+    }
+    py::object py_dev_guard = py::reinterpret_steal<py::object>(py_dev);
+    if (!THPDevice_Check(py_dev)) {
+      return false;
+    }
+    dev = reinterpret_cast<THPDevice*>(py_dev)->device;
+  }
+  out_dev = dev;
+  return true;
+}
+
+std::optional<habana::graph::PrebuiltRuntimeSig> build_prebuilt_runtime_sig(
+    const py::object& example_inputs,
+    const py::object& example_outputs) {
+  if (example_inputs.is_none()) {
+    return std::nullopt;
+  }
+  PyObject* fast_in =
+      PySequence_Fast(example_inputs.ptr(), "example_inputs must be a sequence");
+  if (!fast_in) {
+    PyErr_Clear();
+    return std::nullopt;
+  }
+  py::object fast_in_guard = py::reinterpret_steal<py::object>(fast_in);
+  const Py_ssize_t n_in = PySequence_Fast_GET_SIZE(fast_in);
+  PyObject** in_items = PySequence_Fast_ITEMS(fast_in);
+
+  habana::graph::PrebuiltRuntimeSig sig;
+  sig.inputs.reserve(static_cast<size_t>(n_in));
+  for (Py_ssize_t i = 0; i < n_in; ++i) {
+    PyObject* item = in_items[i];
+    habana::graph::PrebuiltInputExpectation exp;
+    if (THPVariable_Check(item)) {
+      const at::Tensor& t = THPVariable_Unpack(item);
+      c10::Device dev(c10::DeviceType::CPU);
+      if (!resolve_tensor_device_and_check_static(item, t, dev)) {
+        return std::nullopt;
+      }
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::Tensor;
+      exp.sizes.assign(t.sizes().begin(), t.sizes().end());
+      exp.strides.assign(t.strides().begin(), t.strides().end());
+      exp.dtype = t.scalar_type();
+      exp.device_type = dev.type();
+      exp.device_index = dev.index();
+      exp.storage_offset = t.storage_offset();
+    } else if (item == Py_None) {
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::None;
+    } else if (PyBool_Check(item)) {
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::Bool;
+      exp.bool_val = (item == Py_True);
+    } else if (PyLong_Check(item)) {
+      int overflow = 0;
+      long long val = PyLong_AsLongLongAndOverflow(item, &overflow);
+      if (overflow != 0 || (val == -1 && PyErr_Occurred())) {
+        PyErr_Clear();
+        return std::nullopt;
+      }
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::Int;
+      exp.int_val = static_cast<int64_t>(val);
+    } else if (PyFloat_Check(item)) {
+      const double d = PyFloat_AS_DOUBLE(item);
+      if (std::isnan(d)) {
+        return std::nullopt;
+      }
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::Double;
+      exp.double_val = d;
+    } else if (PyUnicode_Check(item)) {
+      Py_ssize_t len = 0;
+      const char* s = PyUnicode_AsUTF8AndSize(item, &len);
+      if (!s) {
+        PyErr_Clear();
+        return std::nullopt;
+      }
+      exp.kind = habana::graph::PrebuiltInputExpectation::Kind::String;
+      exp.str_val.assign(s, static_cast<size_t>(len));
+    } else {
+      return std::nullopt;
+    }
+    sig.inputs.push_back(std::move(exp));
+  }
+
+  if (!example_outputs.is_none()) {
+    PyObject* fast_out = PySequence_Fast(
+        example_outputs.ptr(), "example_outputs must be a sequence");
+    if (!fast_out) {
+      PyErr_Clear();
+      return std::nullopt;
+    }
+    py::object fast_out_guard = py::reinterpret_steal<py::object>(fast_out);
+    const Py_ssize_t n_out = PySequence_Fast_GET_SIZE(fast_out);
+    PyObject** out_items = PySequence_Fast_ITEMS(fast_out);
+    sig.outputs.reserve(static_cast<size_t>(n_out));
+    for (Py_ssize_t j = 0; j < n_out; ++j) {
+      PyObject* item = out_items[j];
+      if (!THPVariable_Check(item)) {
+        return std::nullopt;
+      }
+      const at::Tensor& o = THPVariable_Unpack(item);
+      c10::Device dev(c10::DeviceType::CPU);
+      if (!resolve_tensor_device_and_check_static(item, o, dev)) {
+        return std::nullopt;
+      }
+      habana::graph::PrebuiltOutputExpectation oexp;
+      oexp.sizes.assign(o.sizes().begin(), o.sizes().end());
+      oexp.strides.assign(o.strides().begin(), o.strides().end());
+      oexp.dtype = o.scalar_type();
+      oexp.device_type = dev.type();
+      oexp.device_index = dev.index();
+      sig.outputs.push_back(std::move(oexp));
+    }
+  }
+  return sig;
 }
 
 std::size_t calculate_symval_hashcode(
@@ -368,7 +497,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
          std::vector<size_t> outputs_order,
          habana::graph::InputViewBaseSizes input_view_base_sizes,
          habana::graph::H2dScalesIndicesNames h2d_scales_idx_names,
-         habana::AdjacentCastFp8Indices adjacent_cast_fp8_indices) -> py::object {
+         habana::AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+         py::object example_inputs,
+         py::object example_outputs) -> py::object {
+        std::optional<habana::graph::PrebuiltRuntimeSig> runtime_sig;
+        if (!example_inputs.is_none()) {
+          runtime_sig =
+              build_prebuilt_runtime_sig(example_inputs, example_outputs);
+          if (!runtime_sig.has_value()) {
+            return py::none();
+          }
+        }
         auto id = habana::graph::GraphStorage::get().add_prebuilt_recipe(
             recipe_hash,
             parent_graph_name,
@@ -378,7 +517,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             std::move(outputs_order),
             std::move(input_view_base_sizes),
             std::move(h2d_scales_idx_names),
-            std::move(adjacent_cast_fp8_indices));
+            std::move(adjacent_cast_fp8_indices),
+            std::move(runtime_sig));
         if (!id.has_value()) {
           return py::none();
         }
@@ -392,7 +532,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("outputs_order"),
       py::arg("input_view_base_sizes"),
       py::arg("h2d_scales_idx_names"),
-      py::arg("adjacent_cast_fp8_indices"));
+      py::arg("adjacent_cast_fp8_indices"),
+      py::arg("example_inputs") = py::none(),
+      py::arg("example_outputs") = py::none());
+  m.def("freeze_recipe_metadata", [](size_t recipe_id) {
+    habana::graph::GraphStorage::get().freeze_recipe_metadata(recipe_id);
+  });
   m.def("flush_recipe_disk_cache", []() {
     habana::graph::GraphStorage::get().flush_recipe_disk_cache();
   });

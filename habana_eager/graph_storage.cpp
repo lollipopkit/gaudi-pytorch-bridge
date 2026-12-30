@@ -73,7 +73,8 @@ std::optional<size_t> GraphStorage::add_prebuilt_recipe(
     std::vector<size_t> outputs_order,
     InputViewBaseSizes input_view_base_sizes,
     H2dScalesIndicesNames h2d_scales_idx_names,
-    AdjacentCastFp8Indices adjacent_cast_fp8_indices) {
+    AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+    std::optional<PrebuiltRuntimeSig> runtime_sig) {
   PT_EAGER_TRACE;
   if (!HPUDeviceContext::is_device_acquired()) {
     return std::nullopt;
@@ -132,6 +133,36 @@ std::optional<size_t> GraphStorage::add_prebuilt_recipe(
     }
   }
 
+  if (runtime_sig.has_value()) {
+    if (runtime_sig->inputs.size() != expected_num_inputs) {
+      return std::nullopt;
+    }
+    if (!runtime_sig->outputs.empty() &&
+        runtime_sig->outputs.size() != outputs_order.size()) {
+      return std::nullopt;
+    }
+    const auto active_hpu_idx =
+        static_cast<c10::DeviceIndex>(HPUDeviceContext::get_device().id());
+    size_t sig_offsets_key = 0;
+    for (auto& exp : runtime_sig->inputs) {
+      if (exp.kind == PrebuiltInputExpectation::Kind::Tensor) {
+        if (exp.device_type == c10::DeviceType::HPU && exp.device_index < 0) {
+          exp.device_index = active_hpu_idx;
+        }
+        sig_offsets_key = at::hash_combine(
+            sig_offsets_key, static_cast<size_t>(exp.storage_offset));
+      }
+    }
+    for (auto& oexp : runtime_sig->outputs) {
+      if (oexp.device_type == c10::DeviceType::HPU && oexp.device_index < 0) {
+        oexp.device_index = active_hpu_idx;
+      }
+    }
+    if (sig_offsets_key != expected_storage_offsets_key) {
+      return std::nullopt;
+    }
+  }
+
   const size_t output_recipe_group_id = m_storage_vec.size();
   m_storage_vec.emplace_back(
       output_recipe_group_id,
@@ -144,8 +175,15 @@ std::optional<size_t> GraphStorage::add_prebuilt_recipe(
       std::move(outputs_order),
       std::move(input_view_base_sizes),
       std::move(h2d_scales_idx_names),
-      std::move(adjacent_cast_fp8_indices));
+      std::move(adjacent_cast_fp8_indices),
+      std::move(runtime_sig));
   return output_recipe_group_id;
+}
+
+void GraphStorage::freeze_recipe_metadata(size_t recipe_id) {
+  if (recipe_id < m_storage_vec.size()) {
+    m_storage_vec.at(recipe_id).FreezeRecipeMetadata();
+  }
 }
 
 CompiledRecipeMetadata GraphStorage::get_recipe_metadata(size_t recipe_id) {

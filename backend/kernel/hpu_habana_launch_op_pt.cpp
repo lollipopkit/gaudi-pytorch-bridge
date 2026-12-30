@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "backend/kernel/hpu_habana_launch_op_pt.h"
+#include "backend/helpers/flat_ptr_set.h"
 #include <ATen/native/Resize.h>
 #include <ATen/record_function.h>
 #include <absl/functional/any_invocable.h>
@@ -5113,14 +5114,15 @@ void HabanaLaunchOpPT::PublishRecipeMetadata(const RecipeValueSpec& rvs) {
   // parent_index).
   size_t external_aliased_inputs = 0;
   {
-    std::unordered_set<const void*> seen_storages;
-    seen_storages.reserve(input_refs_.size());
+    thread_local FlatPtrSet seen_storages;
+    seen_storages.reset(input_refs_.size());
     auto check_tensor = [&](const at::Tensor& t) {
-      if (t.device().type() != c10::DeviceType::HPU) {
+      if (!t.defined() || t.device().type() != c10::DeviceType::HPU ||
+          !t.has_storage()) {
         return;
       }
       const void* storage_ptr = t.storage().data_ptr().get();
-      if (storage_ptr != nullptr && !seen_storages.insert(storage_ptr).second) {
+      if (storage_ptr != nullptr && !seen_storages.insert(storage_ptr)) {
         external_aliased_inputs++;
       }
     };

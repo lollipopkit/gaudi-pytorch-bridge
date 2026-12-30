@@ -56,8 +56,10 @@ class GraphStorage {
       std::vector<size_t> outputs_order,
       InputViewBaseSizes input_view_base_sizes,
       H2dScalesIndicesNames h2d_scales_idx_names,
-      AdjacentCastFp8Indices adjacent_cast_fp8_indices);
+      AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+      std::optional<PrebuiltRuntimeSig> runtime_sig = std::nullopt);
   CompiledRecipeMetadata get_recipe_metadata(size_t recipe_id);
+  void freeze_recipe_metadata(size_t recipe_id);
   void flush_recipe_disk_cache();
   torch::jit::Stack launch_recipe(
       size_t recipe_id,

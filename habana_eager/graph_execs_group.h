@@ -37,6 +37,41 @@ class PrebuiltGuardMismatchError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+struct PrebuiltInputExpectation {
+  enum class Kind : uint8_t {
+    Tensor,
+    None,
+    Bool,
+    Int,
+    Double,
+    String,
+  };
+  Kind kind = Kind::None;
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> strides;
+  c10::ScalarType dtype = c10::ScalarType::Undefined;
+  c10::DeviceType device_type = c10::DeviceType::CPU;
+  c10::DeviceIndex device_index = -1;
+  int64_t storage_offset = 0;
+  bool bool_val = false;
+  int64_t int_val = 0;
+  double double_val = 0.0;
+  std::string str_val;
+};
+
+struct PrebuiltOutputExpectation {
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> strides;
+  c10::ScalarType dtype = c10::ScalarType::Undefined;
+  c10::DeviceType device_type = c10::DeviceType::CPU;
+  c10::DeviceIndex device_index = -1;
+};
+
+struct PrebuiltRuntimeSig {
+  std::vector<PrebuiltInputExpectation> inputs;
+  std::vector<PrebuiltOutputExpectation> outputs;
+};
+
 class PrebuiltGraphExec {
  public:
   PrebuiltGraphExec(
@@ -49,7 +84,12 @@ class PrebuiltGraphExec {
       std::vector<size_t> outputs_order,
       InputViewBaseSizes input_view_base_sizes,
       H2dScalesIndicesNames h2d_scales_idx_names,
-      AdjacentCastFp8Indices adjacent_cast_fp8_indices);
+      AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+      std::optional<PrebuiltRuntimeSig> runtime_sig = std::nullopt);
+
+  bool has_runtime_sig() const {
+    return m_runtime_sig.has_value();
+  }
 
   torch::jit::Stack launch(
       const std::shared_ptr<PrebuiltGraphExec>& self_keepalive,
@@ -82,6 +122,7 @@ class PrebuiltGraphExec {
   InputViewBaseSizes m_input_view_base_sizes;
   H2dScalesIndicesNames m_h2d_scales_idx_names;
   AdjacentCastFp8Indices m_adjacent_cast_fp8_indices;
+  std::optional<PrebuiltRuntimeSig> m_runtime_sig;
   bool m_is_pipeline_supported = false;
 };
 
@@ -112,13 +153,15 @@ struct GraphExecsGroup {
       std::vector<size_t> outputs_order,
       InputViewBaseSizes input_view_base_sizes,
       H2dScalesIndicesNames h2d_scales_idx_names,
-      AdjacentCastFp8Indices adjacent_cast_fp8_indices);
+      AdjacentCastFp8Indices adjacent_cast_fp8_indices,
+      std::optional<PrebuiltRuntimeSig> runtime_sig = std::nullopt);
 
   torch::jit::Stack launch(
       torch::jit::Stack& inputs,
       std::vector<at::Tensor>& outputs);
 
   CompiledRecipeMetadata GetCompiledMetadata() const;
+  void FreezeRecipeMetadata();
 
   void ResetSeed();
 
@@ -147,6 +190,7 @@ struct GraphExecsGroup {
   std::unordered_map<std::size_t, GraphExec> m_graph_exec_storage;
   std::shared_ptr<PrebuiltGraphExec> m_prebuilt_exec;
   size_t m_primary_key = 0;
+  bool m_metadata_frozen = false;
 
   static std::size_t generate_key(torch::jit::Stack& stack);
 

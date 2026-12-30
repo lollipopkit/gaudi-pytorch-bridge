@@ -15,7 +15,9 @@
 #include "habana_eager/graph_exec.h"
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include "backend/habana_device/HPUStream.h"
 #include "backend/helpers/dynamic_graph_utils.h"
 #include "backend/helpers/dynamic_shape_info.h"
@@ -350,6 +352,39 @@ void GraphExec::OptimizeGraph(torch::jit::Stack& backend_inputs) {
   }
 }
 
+namespace {
+bool is_fx_frontend_cache_enabled_env() {
+  const char* v = std::getenv("PT_HPU_FX_FRONTEND_CACHE");
+  if (v == nullptr) {
+    return true;
+  }
+  std::string_view sv(v);
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+          sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() &&
+         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+          sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) {
+    return true;
+  }
+  std::string lower;
+  lower.reserve(sv.size());
+  for (unsigned char c : sv) {
+    lower.push_back(
+        (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                               : static_cast<char>(c));
+  }
+  return !(
+      lower == "0" || lower == "false" || lower == "f" || lower == "off" ||
+      lower == "no" || lower == "n");
+}
+} // namespace
+
 GraphExec::GraphExec(
     size_t recipe_id,
     std::shared_ptr<habana_torch::jit::Graph> graph,
@@ -376,8 +411,14 @@ GraphExec::GraphExec(
       m_const_indexes(const_indexes),
       m_has_dynamic_marked_tensors(has_dynamic_marked_tensors),
       m_last_launch_info(
-          std::make_shared<
-              habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>()) {
+          (inference && !dynamic && !has_randoms && has_preallocated_outputs &&
+           const_indexes.empty() && is_fx_frontend_cache_enabled_env())
+              ? std::make_shared<
+                    habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>()
+              : nullptr),
+      m_metadata_frozen(
+          m_last_launch_info ? std::make_unique<std::atomic<bool>>(false)
+                             : nullptr) {
   PT_EAGER_TRACE;
 
   if (m_graph_name.find("_fx") != std::string::npos) {
@@ -650,6 +691,13 @@ CompiledRecipeMetadata GraphExec::GetCompiledMetadata(
   {
     std::lock_guard<std::mutex> lg(m_last_launch_info->mu);
     if (!m_last_launch_info->ready) {
+      return meta;
+    }
+    // Metadata export is strictly one-shot: once frozen (either by an earlier
+    // export or by FreezeRecipeMetadata), subsequent launches stop updating or
+    // invalidating m_last_launch_info, so a second read must return invalid.
+    if (!m_metadata_frozen ||
+        m_metadata_frozen->exchange(true, std::memory_order_acq_rel)) {
       return meta;
     }
     hash = m_last_launch_info->recipe_hash;
@@ -974,6 +1022,12 @@ torch::jit::Stack GraphExec::launch(
   return habana::eager::convert_ivalues_to_backend_tensors(ret_stack);
 }
 
+void GraphExec::FreezeRecipeMetadata() {
+  if (m_metadata_frozen) {
+    m_metadata_frozen->store(true, std::memory_order_release);
+  }
+}
+
 void GraphExec::ResetSeed() {
   m_reset_seed = true;
 }
@@ -1012,7 +1066,9 @@ torch::jit::Stack GraphExec::LaunchRecipe(
     auto* impl = input_tensor.unsafeGetTensorImpl();
     impl->set_storage_offset(0);
     impl->set_sizes_contiguous(base_sizes_to_set);
-    if (base_sizes_to_set != base_sizes && m_last_launch_info) {
+    if (base_sizes_to_set != base_sizes && m_last_launch_info &&
+        (!m_metadata_frozen ||
+         !m_metadata_frozen->load(std::memory_order_acquire))) {
       std::lock_guard<std::mutex> lg(m_last_launch_info->mu);
       if (m_last_launch_info->ready) {
         m_last_launch_info->recipe_hash = 0;
@@ -1078,11 +1134,17 @@ torch::jit::Stack GraphExec::LaunchRecipe(
   }
 
   m_graph_and_meta->SetHPUStream(stream);
+  const bool collect_metadata =
+      m_last_launch_info != nullptr &&
+      (!m_metadata_frozen ||
+       !m_metadata_frozen->load(std::memory_order_acquire));
   try {
     if (m_is_pipeline_supported) {
       auto habana_launch_op =
           std::make_unique<habana::HabanaLaunchOpPT>(m_graph_and_meta);
-      habana_launch_op->set_recipe_metadata_sink(m_last_launch_info);
+      if (collect_metadata) {
+        habana_launch_op->set_recipe_metadata_sink(m_last_launch_info);
+      }
       habana_launch_op->set_input_stack(stack);
       habana_launch_op->set_symbol_values(in_symbol_value_map);
       auto& launch_input_stack = habana_launch_op->get_input_stack();
@@ -1108,7 +1170,9 @@ torch::jit::Stack GraphExec::LaunchRecipe(
       return {};
     } else {
       habana::HabanaLaunchOpPT habana_launch_op(m_graph_and_meta);
-      habana_launch_op.set_recipe_metadata_sink(m_last_launch_info);
+      if (collect_metadata) {
+        habana_launch_op.set_recipe_metadata_sink(m_last_launch_info);
+      }
       habana_launch_op.set_input_stack(stack);
       habana_launch_op.set_symbol_values(in_symbol_value_map);
       habana_launch_op.run(

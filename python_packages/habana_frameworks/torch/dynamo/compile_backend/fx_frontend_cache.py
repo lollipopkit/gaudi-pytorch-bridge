@@ -70,9 +70,12 @@ _CLUSTER_FLUSH_BATCH_SIZE = 32
 _CLUSTER_FLUSH_INTERVAL_S = 5.0
 
 _LOCK = threading.Lock()
+_CAPTURE_LOCK = threading.Lock()
 _MEM_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _CLUSTER_MEM_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _PENDING_CLUSTER_SAVES: list[tuple[int, int, str, str | None, str, str]] = []
+_PENDING_CLUSTER_SAVE_RIDS: set[int] = set()
+_CAPTURED_CLUSTER_META: dict[int, dict[str, Any] | None] = {}
 _LAST_CLUSTER_FLUSH_TS: float = 0.0
 _BRIDGE_PY_DIGEST: str | None = None
 _ATEXIT_REGISTERED = False
@@ -139,12 +142,15 @@ def get_fx_frontend_cache_stats() -> dict[str, int]:
 
 
 def reset_fx_frontend_cache() -> None:
-    with _LOCK:
-        _MEM_CACHE.clear()
-        _CLUSTER_MEM_CACHE.clear()
-        _PENDING_CLUSTER_SAVES.clear()
-        for k in _STATS:
-            _STATS[k] = 0
+    with _CAPTURE_LOCK:
+        with _LOCK:
+            _MEM_CACHE.clear()
+            _CLUSTER_MEM_CACHE.clear()
+            _PENDING_CLUSTER_SAVES.clear()
+            _PENDING_CLUSTER_SAVE_RIDS.clear()
+            _CAPTURED_CLUSTER_META.clear()
+            for k in _STATS:
+                _STATS[k] = 0
 
 
 def _cache_log_enabled() -> bool:
@@ -401,7 +407,7 @@ class PrebuiltHabanaGraphModule:
             sorted(in_to_out_dups.items(), key=lambda item: item[1]) if in_to_out_dups is not None else None
         )
 
-    def __call__(self, *args):
+    def call_tuple(self, args: tuple[Any, ...]):
         out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
         if self._in_to_out_dups_sorted:
             out_stack = (
@@ -413,6 +419,9 @@ class PrebuiltHabanaGraphModule:
                 return None
             out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
         return out_stack
+
+    def __call__(self, *args):
+        return self.call_tuple(args)
 
 
 def _resolve_ref(
@@ -479,6 +488,7 @@ def _build_callable_from_manifest(
     manifest: dict[str, Any],
     expected_num_inputs: int,
     fallback_compile_fn=None,
+    example_inputs: list[Any] | None = None,
 ):
     from ._recipe_compiler_C import PrebuiltGuardMismatchError, add_prebuilt_recipe
 
@@ -521,6 +531,18 @@ def _build_callable_from_manifest(
         h2d_scales = [(list(idxs), str(name)) for idxs, name in cspec.get("h2d_scales_idx_names", [])]
         adj_fp8 = [(int(a), int(b)) for a, b in cspec.get("adjacent_cast_fp8_indices", [])]
 
+        in_refs = cspec["input_refs"]
+        cluster_example_inputs = None
+        if (
+            example_inputs is not None
+            and isinstance(in_refs, list)
+            and all(
+                isinstance(r, list) and len(r) == 2 and r[0] == "in" and isinstance(r[1], int) and 0 <= r[1] < len(example_inputs)
+                for r in in_refs
+            )
+        ):
+            cluster_example_inputs = tuple(example_inputs[r[1]] for r in in_refs)
+
         recipe_id = add_prebuilt_recipe(
             recipe_hash=int(cspec["recipe_hash"]),
             parent_graph_name=str(cspec["name"]),
@@ -531,6 +553,7 @@ def _build_callable_from_manifest(
             input_view_base_sizes=input_view_base_sizes,
             h2d_scales_idx_names=h2d_scales,
             adjacent_cast_fp8_indices=adj_fp8,
+            example_inputs=cluster_example_inputs,
         )
         if recipe_id is None:
             return None
@@ -630,28 +653,97 @@ def _build_callable_from_manifest(
                     for i, x in enumerate(output_ref[1])
                 )
             )
-            if direct_identity and (is_direct_c0 or is_flat_tuple_from_c0 or is_unpack_c0):
+            if is_direct_c0 or is_flat_tuple_from_c0 or is_unpack_c0:
                 out_is_list = isinstance(output_ref, list) and output_ref[0] == "L"
                 wrap_single = is_flat_tuple_from_c0
+                call_tuple0 = mod0.call_tuple
 
-                def _single_boxed(args: list):
-                    fn = fallback_fn_holder[0]
-                    if fn is not None:
-                        return fn(args)
-                    call_args = tuple(args)
-                    args.clear()
-                    try:
-                        res = mod0(*call_args)
-                    except PrebuiltGuardMismatchError:
-                        return _run_fallback(list(call_args))
-                    if wrap_single:
-                        return (res,)
-                    if out_is_list:
-                        return list(res) if type(res) is tuple else [res]
-                    return res
+                if direct_identity:
+                    def _single_boxed(args: list):
+                        fn = fallback_fn_holder[0]
+                        if fn is not None:
+                            return fn(args)
+                        call_args = tuple(args)
+                        args.clear()
+                        try:
+                            res = call_tuple0(call_args)
+                        except PrebuiltGuardMismatchError:
+                            return _run_fallback(list(call_args))
+                        if wrap_single:
+                            return (res,)
+                        if out_is_list:
+                            return list(res) if type(res) is tuple else [res]
+                        return res
+                else:
+                    if not in_idxs:
+                        _extract = lambda seq: ()
+                    elif len(in_idxs) == 1:
+                        _i0 = in_idxs[0]
+                        _extract = lambda seq, _i0=_i0: (seq[_i0],)
+                    else:
+                        _extract = operator.itemgetter(*in_idxs)
+
+                    def _single_boxed(args: list):
+                        fn = fallback_fn_holder[0]
+                        if fn is not None:
+                            return fn(args)
+                        outer_copy = list(args)
+                        args.clear()
+                        if len(outer_copy) != expected_num_inputs:
+                            return _run_fallback(outer_copy)
+                        call_args = _extract(outer_copy)
+                        try:
+                            res = call_tuple0(call_args)
+                        except PrebuiltGuardMismatchError:
+                            return _run_fallback(outer_copy)
+                        if wrap_single:
+                            return (res,)
+                        if out_is_list:
+                            return list(res) if type(res) is tuple else [res]
+                        return res
 
                 _single_boxed._boxed_call = True
                 return _single_boxed
+
+    # Precompile fast C-level itemgetter extractors for cluster input tuples in _multi_boxed
+    # to avoid calling recursive Python _resolve_ref() hundreds of times per forward step.
+    compiled_steps: list[tuple[str, Any, Any, Any]] = []
+    for kind, target, arg_refs in resolved_steps:
+        if kind == "cluster":
+            mod, in_refs, _ = built_clusters[target]
+            if all(isinstance(r, list) and len(r) == 2 and r[0] == "in" for r in in_refs):
+                idxs = tuple(int(r[1]) for r in in_refs)
+                if not idxs:
+                    ext = ("in", lambda seq: ())
+                elif len(idxs) == 1:
+                    _i0 = idxs[0]
+                    ext = ("in", lambda seq, _i0=_i0: (seq[_i0],))
+                else:
+                    ext = ("in", operator.itemgetter(*idxs))
+            elif all(
+                isinstance(r, list)
+                and (
+                    (len(r) == 2 and r[0] == "in")
+                    or (len(r) == 3 and r[0] == "op" and r[2] is None)
+                )
+                for r in in_refs
+            ):
+                flat_idxs = tuple(
+                    int(r[1]) if r[0] == "in" else (expected_num_inputs + int(r[1]))
+                    for r in in_refs
+                )
+                if not flat_idxs:
+                    ext = ("env", lambda seq: ())
+                elif len(flat_idxs) == 1:
+                    _i0 = flat_idxs[0]
+                    ext = ("env", lambda seq, _i0=_i0: (seq[_i0],))
+                else:
+                    ext = ("env", operator.itemgetter(*flat_idxs))
+            else:
+                ext = ("generic", in_refs)
+            compiled_steps.append(("cluster", target, mod.call_tuple, ext))
+        else:
+            compiled_steps.append(("op", target, arg_refs, None))
 
     def _multi_boxed(args: list):
         fn = fallback_fn_holder[0]
@@ -659,17 +751,24 @@ def _build_callable_from_manifest(
             return fn(args)
         outer_inputs = list(args)
         args.clear()
+        if len(outer_inputs) != expected_num_inputs:
+            return _run_fallback(outer_inputs)
         cluster_outputs: list[Any] = [None] * len(built_clusters)
         op_outputs: list[Any] = []
         clusters_launched = 0
-        for kind, target, arg_refs in resolved_steps:
+        for kind, target, payload, ext in compiled_steps:
             if kind == "cluster":
-                mod, in_refs, _ = built_clusters[target]
-                c_args = tuple(
-                    _resolve_ref(r, outer_inputs, cluster_outputs, op_outputs) for r in in_refs
-                )
+                ext_kind, ext_fn = ext
+                if ext_kind == "in":
+                    c_args = ext_fn(outer_inputs)
+                elif ext_kind == "env":
+                    c_args = ext_fn(outer_inputs + op_outputs)
+                else:
+                    c_args = tuple(
+                        _resolve_ref(r, outer_inputs, cluster_outputs, op_outputs) for r in ext_fn
+                    )
                 try:
-                    cluster_outputs[target] = mod(*c_args)
+                    cluster_outputs[target] = payload(c_args)
                 except PrebuiltGuardMismatchError:
                     if clusters_launched == 0 and fallback_compile_fn is not None:
                         return _run_fallback(outer_inputs)
@@ -677,7 +776,7 @@ def _build_callable_from_manifest(
                 clusters_launched += 1
             else:
                 o_args = tuple(
-                    _resolve_ref(r, outer_inputs, cluster_outputs, op_outputs) for r in arg_refs
+                    _resolve_ref(r, outer_inputs, cluster_outputs, op_outputs) for r in payload
                 )
                 op_outputs.append(target(*o_args))
         return _resolve_ref(output_ref, outer_inputs, cluster_outputs, op_outputs)
@@ -732,7 +831,10 @@ def try_lookup_fx_frontend_cache(
     if manifest is not None:
         try:
             fn = _build_callable_from_manifest(
-                manifest, len(example_inputs), fallback_compile_fn=fallback_compile_fn
+                manifest,
+                len(example_inputs),
+                fallback_compile_fn=fallback_compile_fn,
+                example_inputs=example_inputs,
             )
         except Exception:
             fn = None
@@ -984,79 +1086,6 @@ def attach_fx_frontend_cache_saver(
         submod._first_launch_cb = _on_cluster_first_launch
 
 
-def build_cluster_runtime_sig(
-    inputs: tuple[Any, ...],
-    outputs: list[torch.Tensor],
-) -> tuple[Any, ...] | None:
-    """Build exact immutable geometry/scalar signature for runtime validation of a prebuilt cluster."""
-    in_sig = []
-    for inp in inputs:
-        if isinstance(inp, torch.Tensor):
-            in_sig.append((
-                "T",
-                tuple(inp.shape),
-                tuple(inp.stride()),
-                inp.dtype,
-                inp.device.type,
-                inp.device.index,
-                int(inp.storage_offset()),
-            ))
-        elif inp is None or isinstance(inp, (bool, int, float, str)):
-            in_sig.append((type(inp), inp))
-        else:
-            return None
-    out_sig = tuple(
-        (tuple(o.shape), tuple(o.stride()), o.dtype, o.device.type, o.device.index)
-        for o in outputs
-    )
-    return (tuple(in_sig), out_sig)
-
-
-def matches_cluster_inputs_sig(
-    inputs: tuple[Any, ...],
-    expected_in_sig: tuple[Any, ...],
-) -> bool:
-    if len(inputs) != len(expected_in_sig):
-        return False
-    for inp, exp in zip(inputs, expected_in_sig):
-        if exp[0] == "T":
-            if not isinstance(inp, torch.Tensor):
-                return False
-            if (
-                tuple(inp.shape) != exp[1]
-                or tuple(inp.stride()) != exp[2]
-                or inp.dtype != exp[3]
-                or inp.device.type != exp[4]
-                or inp.device.index != exp[5]
-                or int(inp.storage_offset()) != exp[6]
-            ):
-                return False
-        else:
-            if type(inp) is not exp[0] or inp != exp[1]:
-                return False
-    return True
-
-
-def matches_cluster_runtime_sig(
-    inputs: tuple[Any, ...],
-    outputs: list[torch.Tensor],
-    expected_sig: tuple[Any, ...],
-) -> bool:
-    exp_in, exp_out = expected_sig
-    if not matches_cluster_inputs_sig(inputs, exp_in) or len(outputs) != len(exp_out):
-        return False
-    for o, exp in zip(outputs, exp_out):
-        if (
-            tuple(o.shape) != exp[0]
-            or tuple(o.stride()) != exp[1]
-            or o.dtype != exp[2]
-            or o.device.type != exp[3]
-            or o.device.index != exp[4]
-        ):
-            return False
-    return True
-
-
 def _compute_cluster_ir_digest(submod: HabanaGraphModule) -> str | None:
     """Compute a sound digest of the cluster JIT IR + exact FX get_attr constant bytes."""
     cached = getattr(submod, "_jit_ir_digest", None)
@@ -1091,15 +1120,11 @@ def _compute_cluster_runtime_key(
     inputs: tuple[Any, ...],
     outputs: list[torch.Tensor],
     is_reusable: tuple[bool, ...],
-) -> tuple[str, tuple[Any, ...]] | None:
-    """Compute canonical key + exact runtime signature for a concrete static-compiled bucket."""
+) -> str | None:
+    """Compute canonical key for a concrete static-compiled bucket."""
     try:
         jit_digest = _compute_cluster_ir_digest(submod)
         if jit_digest is None:
-            return None
-
-        runtime_sig = build_cluster_runtime_sig(inputs, outputs)
-        if runtime_sig is None:
             return None
 
         seen_hpu_storages: set[int] = set()
@@ -1145,71 +1170,96 @@ def _compute_cluster_runtime_key(
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        return hashlib.blake2b(payload, digest_size=16).hexdigest(), runtime_sig
+        return hashlib.blake2b(payload, digest_size=16).hexdigest()
     except Exception:
         return None
+
+
+def capture_cluster_recipe_metadata(rid: int) -> None:
+    """Eagerly snapshot metadata for a pending cluster rid and freeze C++ metadata collection."""
+    with _CAPTURE_LOCK:
+        with _LOCK:
+            if rid not in _PENDING_CLUSTER_SAVE_RIDS or rid in _CAPTURED_CLUSTER_META:
+                return
+        try:
+            from ._recipe_compiler_C import get_recipe_metadata
+
+            meta = get_recipe_metadata(rid)
+        except Exception:
+            meta = None
+        with _LOCK:
+            if rid in _PENDING_CLUSTER_SAVE_RIDS:
+                _CAPTURED_CLUSTER_META[rid] = meta if meta else None
+    maybe_flush_cluster_recipe_cache()
 
 
 def flush_fx_frontend_cache() -> None:
     """Flush Synapse DiskCache and atomically persist all pending cluster (.hrc) manifests."""
     global _LAST_CLUSTER_FLUSH_TS
-    with _LOCK:
-        if not _PENDING_CLUSTER_SAVES:
-            return
-        pending = list(_PENDING_CLUSTER_SAVES)
-        _PENDING_CLUSTER_SAVES.clear()
-        _LAST_CLUSTER_FLUSH_TS = time.monotonic()
+    with _CAPTURE_LOCK:
+        with _LOCK:
+            if not _PENDING_CLUSTER_SAVES:
+                return
+            pending = list(_PENDING_CLUSTER_SAVES)
+            _PENDING_CLUSTER_SAVES.clear()
+            _PENDING_CLUSTER_SAVE_RIDS.clear()
+            captured_meta = dict(_CAPTURED_CLUSTER_META)
+            _CAPTURED_CLUSTER_META.clear()
+            _LAST_CLUSTER_FLUSH_TS = time.monotonic()
 
-    try:
-        from ._recipe_compiler_C import flush_recipe_disk_cache, get_recipe_metadata
-
-        flush_recipe_disk_cache()
-    except Exception:
-        return
-
-    stored = 0
-    for rid, expected_num_outputs, name, fx_dir, env_fp, cluster_key in pending:
         try:
-            meta = get_recipe_metadata(rid)
-            if not meta:
-                continue
-            outputs_order = [int(x) for x in meta["outputs_order"]]
-            if len(outputs_order) != expected_num_outputs:
-                continue
-            entry = {
-                "schema": FRONTEND_CACHE_SCHEMA_VERSION,
-                "env_fp": env_fp,
-                "name": name,
-                "recipe_hash": int(meta["recipe_hash"]),
-                "num_inputs": int(meta["num_inputs"]),
-                "storage_offsets_key": int(meta["storage_offsets_key"]),
-                "perm_hash": int(meta["perm_hash"]),
-                "outputs_order": outputs_order,
-                "input_view_base_sizes": [
-                    [int(idx), [int(d) for d in sizes]]
-                    for idx, sizes in meta["input_view_base_sizes"]
-                ],
-                "h2d_scales_idx_names": [
-                    [[int(i) for i in idxs], str(op_name)]
-                    for idxs, op_name in meta["h2d_scales_idx_names"]
-                ],
-                "adjacent_cast_fp8_indices": [
-                    [int(a), int(b)] for a, b in meta["adjacent_cast_fp8_indices"]
-                ],
-            }
-            with _LOCK:
-                _CLUSTER_MEM_CACHE[(env_fp, cluster_key)] = entry
-                _STATS["cluster_stores"] += 1
-            if fx_dir is not None:
-                _write_json_atomic(
-                    os.path.join(fx_dir, env_fp, "hrc", f"{cluster_key}.hrc"),
-                    entry,
-                )
-            stored += 1
+            from ._recipe_compiler_C import flush_recipe_disk_cache, get_recipe_metadata
+
+            flush_recipe_disk_cache()
         except Exception:
-            continue
-    if stored and _cache_log_enabled():
-        logger.warn("FX cluster recipe cache flushed %d manifests", stored)
+            return
+
+        stored = 0
+        for rid, expected_num_outputs, name, fx_dir, env_fp, cluster_key in pending:
+            try:
+                if rid in captured_meta:
+                    meta = captured_meta[rid]
+                else:
+                    meta = get_recipe_metadata(rid)
+                if not meta:
+                    continue
+                outputs_order = [int(x) for x in meta["outputs_order"]]
+                if len(outputs_order) != expected_num_outputs:
+                    continue
+                entry = {
+                    "schema": FRONTEND_CACHE_SCHEMA_VERSION,
+                    "env_fp": env_fp,
+                    "name": name,
+                    "recipe_hash": int(meta["recipe_hash"]),
+                    "num_inputs": int(meta["num_inputs"]),
+                    "storage_offsets_key": int(meta["storage_offsets_key"]),
+                    "perm_hash": int(meta["perm_hash"]),
+                    "outputs_order": outputs_order,
+                    "input_view_base_sizes": [
+                        [int(idx), [int(d) for d in sizes]]
+                        for idx, sizes in meta["input_view_base_sizes"]
+                    ],
+                    "h2d_scales_idx_names": [
+                        [[int(i) for i in idxs], str(op_name)]
+                        for idxs, op_name in meta["h2d_scales_idx_names"]
+                    ],
+                    "adjacent_cast_fp8_indices": [
+                        [int(a), int(b)] for a, b in meta["adjacent_cast_fp8_indices"]
+                    ],
+                }
+                with _LOCK:
+                    _CLUSTER_MEM_CACHE[(env_fp, cluster_key)] = entry
+                    _STATS["cluster_stores"] += 1
+                if fx_dir is not None:
+                    _write_json_atomic(
+                        os.path.join(fx_dir, env_fp, "hrc", f"{cluster_key}.hrc"),
+                        entry,
+                    )
+                stored += 1
+            except Exception:
+                continue
+        if stored and _cache_log_enabled():
+            logger.warn("FX cluster recipe cache flushed %d manifests", stored)
 
 
 def _atexit_flush_caches() -> None:
@@ -1241,7 +1291,7 @@ def try_lookup_cluster_recipe_cache(
     inputs: tuple[Any, ...],
     outputs: list[torch.Tensor],
     is_reusable: tuple[bool, ...],
-) -> tuple[int | None, tuple[str | None, str, str, int, tuple[Any, ...]] | None]:
+) -> tuple[int | None, tuple[str | None, str, str, int] | None]:
     """Look up a concrete static-compiled HabanaGraphModule bucket in the persistent cluster cache."""
     maybe_flush_cluster_recipe_cache()
 
@@ -1257,10 +1307,9 @@ def try_lookup_cluster_recipe_cache(
         return None, None
     fx_dir, env_fp = dir_and_fp
 
-    key_and_sig = _compute_cluster_runtime_key(submod, inputs, outputs, is_reusable)
-    if key_and_sig is None:
+    cluster_key = _compute_cluster_runtime_key(submod, inputs, outputs, is_reusable)
+    if cluster_key is None:
         return None, None
-    cluster_key, runtime_sig = key_and_sig
 
     mem_key = (env_fp, cluster_key)
     with _LOCK:
@@ -1309,6 +1358,8 @@ def try_lookup_cluster_recipe_cache(
                         (int(a), int(b))
                         for a, b in entry.get("adjacent_cast_fp8_indices", [])
                     ],
+                    example_inputs=inputs,
+                    example_outputs=outputs,
                 )
                 if rid is not None:
                     with _LOCK:
@@ -1317,7 +1368,7 @@ def try_lookup_cluster_recipe_cache(
                         else:
                             _STATS["cluster_disk_hits"] += 1
                             _CLUSTER_MEM_CACHE[mem_key] = entry
-                    return rid, (fx_dir, env_fp, cluster_key, len(outputs), runtime_sig)
+                    return rid, (fx_dir, env_fp, cluster_key, len(outputs))
         except Exception:
             pass
         with _LOCK:
@@ -1326,35 +1377,36 @@ def try_lookup_cluster_recipe_cache(
 
     with _LOCK:
         _STATS["cluster_misses"] += 1
-    return None, (fx_dir, env_fp, cluster_key, len(outputs), runtime_sig)
+    return None, (fx_dir, env_fp, cluster_key, len(outputs))
 
 
 def schedule_cluster_recipe_cache_save(
     rid: int,
     name: str,
-    cluster_ctx: tuple[str | None, str, str, int, tuple[Any, ...]] | None,
+    cluster_ctx: tuple[str | None, str, str, int] | None,
 ) -> None:
     """Queue a newly compiled cluster recipe for batched disk persistence."""
     global _LAST_CLUSTER_FLUSH_TS, _ATEXIT_REGISTERED
     if cluster_ctx is None:
         return
-    fx_dir, env_fp, cluster_key, expected_num_outputs, _ = cluster_ctx
+    fx_dir, env_fp, cluster_key, expected_num_outputs = cluster_ctx
     with _LOCK:
         if not _PENDING_CLUSTER_SAVES:
             _LAST_CLUSTER_FLUSH_TS = time.monotonic()
         _PENDING_CLUSTER_SAVES.append(
             (rid, expected_num_outputs, name, fx_dir, env_fp, cluster_key)
         )
+        _PENDING_CLUSTER_SAVE_RIDS.add(rid)
         if not _ATEXIT_REGISTERED:
             atexit.register(_atexit_flush_caches)
             _ATEXIT_REGISTERED = True
 
 
 def record_cluster_recipe_fallback(
-    cluster_ctx: tuple[str | None, str, str, int, tuple[Any, ...]] | None,
+    cluster_ctx: tuple[str | None, str, str, int] | None,
 ) -> None:
     with _LOCK:
         _STATS["cluster_fallbacks"] += 1
         if cluster_ctx is not None:
-            _, env_fp, cluster_key, _, _ = cluster_ctx
+            _, env_fp, cluster_key, _ = cluster_ctx
             _CLUSTER_MEM_CACHE.pop((env_fp, cluster_key), None)

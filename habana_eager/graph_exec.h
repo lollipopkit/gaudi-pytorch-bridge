@@ -85,6 +85,7 @@ class GraphExec {
       torch::jit::Stack& stack /**[in,out]*/
   );
   CompiledRecipeMetadata GetCompiledMetadata(size_t storage_offsets_key) const;
+  void FreezeRecipeMetadata();
 
   static void PatchScaleH2dTensorsImpl(
       const H2dScalesIndicesNames& h2d_scales_idx_names,
@@ -156,6 +157,7 @@ class GraphExec {
   size_t m_initial_graph_key_with_perm = SIZE_MAX;
   std::shared_ptr<habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>
       m_last_launch_info;
+  std::unique_ptr<std::atomic<bool>> m_metadata_frozen;
 };
 
 } // namespace habana::graph

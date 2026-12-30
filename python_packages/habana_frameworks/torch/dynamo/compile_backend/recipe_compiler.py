@@ -260,6 +260,7 @@ class HabanaGraphModule(torch.nn.Module):
             RangeInfo,
             batch_empty,
             calculate_symval_hashcode,
+            freeze_recipe_metadata,
             graph_compile,
             graph_launch,
             graph_launch_fast,
@@ -281,6 +282,7 @@ class HabanaGraphModule(torch.nn.Module):
         self._PrebuiltGuardMismatchError = PrebuiltGuardMismatchError
         self._batch_empty = batch_empty
         self._calculate_symval_hashcode = calculate_symval_hashcode
+        self._freeze_recipe_metadata = freeze_recipe_metadata
         self._graph_compile = graph_compile
         self._graph_launch = graph_launch
         self._graph_launch_fast = graph_launch_fast
@@ -334,6 +336,8 @@ class HabanaGraphModule(torch.nn.Module):
         self._first_launch_cb = None
         self._jit_ir_digest = None
         self._prebuilt_recipe_ctxs = {}
+        self._pending_cluster_meta_rid = None
+        self._deferred_fast_launch = False
         self._always_recompile_static = (
             self._force_static_compile and self._dynamic and not self._pholder_symbolic_dict
         )
@@ -366,28 +370,26 @@ class HabanaGraphModule(torch.nn.Module):
             prebuilt_ctx = self._prebuilt_recipe_ctxs.get(self._recipe_id)
             if prebuilt_ctx is None:
                 out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
-                if self._in_to_out_dups_sorted is not None:
+                if self._in_to_out_dups_sorted:
                     out_stack = (
                         list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
                     )
                     for input_index, output_index in self._in_to_out_dups_sorted:
                         out_stack.insert(output_index, args[input_index])
+                    if not out_stack:
+                        return None
                     out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
                 return out_stack
             try:
-                from .fx_frontend_cache import matches_cluster_inputs_sig
-
-                if not matches_cluster_inputs_sig(args, prebuilt_ctx[4][0]):
-                    raise self._PrebuiltGuardMismatchError(
-                        "Prebuilt cluster fast-launch input signature mismatch"
-                    )
                 out_stack = self._graph_launch_fast(self._recipe_id, args, self._outputs_batch_spec)
-                if self._in_to_out_dups_sorted is not None:
+                if self._in_to_out_dups_sorted:
                     out_stack = (
                         list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
                     )
                     for input_index, output_index in self._in_to_out_dups_sorted:
                         out_stack.insert(output_index, args[input_index])
+                    if not out_stack:
+                        return None
                     out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
                 return out_stack
             except self._PrebuiltGuardMismatchError:
@@ -397,6 +399,16 @@ class HabanaGraphModule(torch.nn.Module):
                 record_cluster_recipe_fallback(bad_ctx)
                 self._recipe_id = None
                 skip_cluster_cache = True
+
+        if self._pending_cluster_meta_rid is not None:
+            from .fx_frontend_cache import capture_cluster_recipe_metadata
+
+            pending_rid = self._pending_cluster_meta_rid
+            self._pending_cluster_meta_rid = None
+            if self._deferred_fast_launch:
+                self._use_fast_launch = True
+                self._deferred_fast_launch = False
+            capture_cluster_recipe_metadata(pending_rid)
 
         inputs = args
 
@@ -488,6 +500,8 @@ class HabanaGraphModule(torch.nn.Module):
                     has_dynamic_marked_tensors=self._has_dynamic_marked_tensors,
                 )
                 pending_cluster_save_ctx = cluster_save_ctx
+                if pending_cluster_save_ctx is None and self._first_launch_cb is None:
+                    self._freeze_recipe_metadata(self._recipe_id)
 
             if curr_symval_hash is not None:
                 self._symval_recipe_id_map[curr_symval_hash] = self._recipe_id
@@ -498,20 +512,11 @@ class HabanaGraphModule(torch.nn.Module):
             inputs = (None, None) + inputs
 
         if self._recipe_id in self._prebuilt_recipe_ctxs:
-            from .fx_frontend_cache import matches_cluster_runtime_sig, record_cluster_recipe_fallback
-
-            prebuilt_ctx = self._prebuilt_recipe_ctxs[self._recipe_id]
-            sig_ok = (
-                prebuilt_ctx is not None
-                and matches_cluster_runtime_sig(inputs, outputs, prebuilt_ctx[4])
-            )
             try:
-                if not sig_ok:
-                    raise self._PrebuiltGuardMismatchError(
-                        "Prebuilt cluster runtime geometry/scalar signature mismatch"
-                    )
                 out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
             except self._PrebuiltGuardMismatchError:
+                from .fx_frontend_cache import record_cluster_recipe_fallback
+
                 bad_ctx = self._prebuilt_recipe_ctxs.pop(self._recipe_id, None)
                 self._recipe_id = None
                 if curr_symval_hash is not None:
@@ -532,6 +537,7 @@ class HabanaGraphModule(torch.nn.Module):
                     const_indexes=self._const_input_indexes,
                     has_dynamic_marked_tensors=self._has_dynamic_marked_tensors,
                 )
+                self._freeze_recipe_metadata(self._recipe_id)
                 if curr_symval_hash is not None:
                     self._symval_recipe_id_map[curr_symval_hash] = self._recipe_id
                 out_stack = self._graph_launch(self._recipe_id, inputs, outputs, self._name)
@@ -543,6 +549,10 @@ class HabanaGraphModule(torch.nn.Module):
                 schedule_cluster_recipe_cache_save(
                     self._recipe_id, self._name, pending_cluster_save_ctx
                 )
+                self._pending_cluster_meta_rid = self._recipe_id
+                if self._use_fast_launch:
+                    self._use_fast_launch = False
+                    self._deferred_fast_launch = True
 
         if self._first_launch_cb is not None:
             cb = self._first_launch_cb
@@ -550,10 +560,12 @@ class HabanaGraphModule(torch.nn.Module):
             cb(self)
 
         # insert the inputs into the out stack
-        if self._in_to_out_dups_sorted is not None:
+        if self._in_to_out_dups_sorted:
             out_stack = list(out_stack) if type(out_stack) is tuple else ([out_stack] if out_stack is not None else [])
             for input_index, output_index in self._in_to_out_dups_sorted:
                 out_stack.insert(output_index, args[input_index])
+            if not out_stack:
+                return None
             out_stack = tuple(out_stack) if len(out_stack) > 1 else out_stack[0]
 
         return out_stack

@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 #include "backend/jit_graph_cache.h"
+#include "backend/helpers/flat_ptr_set.h"
 #include <sstream>
 #define XXH_STATIC_LINKING_ONLY
 #define XXH_IMPLEMENTATION
@@ -292,22 +293,34 @@ size_t ComputePermutationHashCode(
   size_t perm_hash_code = 0;
   uint32_t cnt = 0;
   for (const auto& input : input_refs) {
-    if (input.isTensor()) {
+    if (C10_LIKELY(input.isTensor())) {
       const auto& tensor = input.toTensor();
-      if (!habana::get_tensor_extra_meta(tensor)->is_shape_tensor()) {
-        synapse_helpers::layouts::MemoryPermutation permutation;
-        std::tie(permutation, std::ignore) =
-            habana_helpers::get_tensor_memory_permutation(tensor);
-        size_t perm_combined = permutation.size();
-        if (perm_combined != 0U) {
-          perm_hash_code = at::hash_combine(perm_hash_code, cnt);
-          HABANA_ASSERT(perm_combined < 8);
-          auto shift_perm = 0;
-          for (const auto& item : permutation) {
-            perm_combined |= (item << shift_perm);
-            shift_perm += 8;
+      if (C10_LIKELY(
+              tensor.defined() &&
+              tensor.device().type() == c10::DeviceType::HPU &&
+              tensor.has_storage())) {
+        auto* impl = tensor.unsafeGetTensorImpl();
+        auto* tmeta = impl
+            ? reinterpret_cast<habana::TensorExtraMeta*>(
+                  impl->get_backend_meta())
+            : nullptr;
+        if (tmeta == nullptr || !tmeta->is_shape_tensor()) {
+          auto* smeta = habana::get_storage_extra_meta(tensor);
+          if (smeta != nullptr) {
+            const auto& permutation = smeta->get_memory_permutation();
+            const size_t perm_size = permutation.size();
+            if (C10_UNLIKELY(perm_size != 0U)) {
+              size_t perm_combined = perm_size;
+              perm_hash_code = at::hash_combine(perm_hash_code, cnt);
+              HABANA_ASSERT(perm_size < 8);
+              auto shift_perm = 0;
+              for (const auto& item : permutation) {
+                perm_combined |= (item << shift_perm);
+                shift_perm += 8;
+              }
+              perm_hash_code = at::hash_combine(perm_hash_code, perm_combined);
+            }
           }
-          perm_hash_code = at::hash_combine(perm_hash_code, perm_combined);
         }
       }
     }
@@ -320,26 +333,29 @@ size_t ComputeSymSizeHashCode(
     at::ArrayRef<habana_torch::jit::IValue> input_refs) {
   size_t running_sym_hash_code = 0;
   uint32_t cnt = 0;
-  std::unordered_set<void*> buff_to_syn_tensor_set_;
+  thread_local FlatPtrSet buff_to_syn_tensor_set;
+  buff_to_syn_tensor_set.reset(input_refs.size());
   for (const auto& input : input_refs) {
     if (C10_LIKELY(input.isTensor())) {
       const auto& pt_tensor = input.toTensor();
-      auto* tmeta = get_tensor_extra_meta(pt_tensor, true);
-      if ((tmeta == nullptr || !tmeta->is_shape_tensor())) {
-        void* pt_tensor_buffer_start = pt_tensor.storage().data_ptr().get();
-        if (pt_tensor_buffer_start == nullptr) {
-          cnt++;
-          continue;
-        }
-        bool is_duplicate_syn_tensor{
-            buff_to_syn_tensor_set_.count(pt_tensor_buffer_start) != 0};
-        if (is_duplicate_syn_tensor) {
-          running_sym_hash_code = at::hash_combine(running_sym_hash_code, cnt);
-          running_sym_hash_code = at::hash_combine(
-              running_sym_hash_code,
-              static_cast<size_t>(true) /* duplicate mem section */);
-        } else {
-          buff_to_syn_tensor_set_.insert(pt_tensor_buffer_start);
+      if (C10_LIKELY(pt_tensor.defined() && pt_tensor.has_storage())) {
+        auto* impl = pt_tensor.unsafeGetTensorImpl();
+        auto* tmeta = impl
+            ? reinterpret_cast<habana::TensorExtraMeta*>(
+                  impl->get_backend_meta())
+            : nullptr;
+        if (tmeta == nullptr || !tmeta->is_shape_tensor()) {
+          void* pt_tensor_buffer_start = pt_tensor.storage().data_ptr().get();
+          if (pt_tensor_buffer_start == nullptr) {
+            cnt++;
+            continue;
+          }
+          if (!buff_to_syn_tensor_set.insert(pt_tensor_buffer_start)) {
+            running_sym_hash_code = at::hash_combine(running_sym_hash_code, cnt);
+            running_sym_hash_code = at::hash_combine(
+                running_sym_hash_code,
+                static_cast<size_t>(true) /* duplicate mem section */);
+          }
         }
       }
     } else if (input.isScalar()) {
