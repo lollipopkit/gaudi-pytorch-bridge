@@ -15,6 +15,7 @@
 
 from contextlib import contextmanager
 from itertools import accumulate
+import numbers
 
 import habana_frameworks.torch.internal.bridge_config as bc
 from habana_frameworks.torch.dynamo.compile_backend import config as hpu_backend_config
@@ -44,7 +45,7 @@ hpu_backend_decompositions_list = [
     aten.arange.default,
     aten.arange.start,
     # aten.avg_pool2d_backward,#though core aten op, it is listed for decomposition in PT FW
-    aten.baddbmm,
+    aten.baddbmm.out,
     aten.binary_cross_entropy.out,
     aten.binary_cross_entropy_backward.default,
     aten.binary_cross_entropy_backward.grad_input,
@@ -866,6 +867,55 @@ def split(self, split_size, dim=0):
         # Slice op is not yet supported for dynamic shape in torch compile
         result[idx - 1] = aten.slice(self, dim, new_split[idx - 1], new_split[idx], 1)
     return tuple(result)
+
+
+@register_custom_decomposition(aten.baddbmm.default, hpu_backend_decompositions_common)
+def baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
+    if not self.is_floating_point() and not self.is_complex():
+        beta = int(beta)
+        alpha = int(alpha)
+    out_dtype = self.dtype
+    alpha_is_one = isinstance(alpha, numbers.Number) and alpha == 1
+    beta_is_zero = isinstance(beta, numbers.Number) and beta == 0
+    beta_is_one = isinstance(beta, numbers.Number) and beta == 1
+
+    # Float16 has a narrow exponent range (max 65504) so an unscaled `torch.bmm(batch1, batch2)`
+    # can overflow to inf before `* alpha` (e.g. scaled attention scores). Keep FP16 in FP32
+    # opmath; run BFloat16 (FP32 exponent range) directly on native BF16 MME (~2.8x faster).
+    if torch.float16 in (out_dtype, batch1.dtype, batch2.dtype):
+        result = torch.bmm(batch1.to(torch.float32), batch2.to(torch.float32))
+        self_exp = self.expand_as(result)
+        if not alpha_is_one:
+            result = result * alpha
+        if beta_is_zero:
+            return result.to(out_dtype)
+        self_f = self_exp.to(torch.float32)
+        if not beta_is_one:
+            self_f = self_f * beta
+        return (self_f + result).to(out_dtype)
+
+    result = torch.bmm(batch1, batch2)
+    self_exp = self.expand_as(result)
+    if out_dtype == torch.bfloat16 and (not alpha_is_one or not (beta_is_zero or beta_is_one)):
+        res_f = result.to(torch.float32)
+        if not alpha_is_one:
+            res_f = res_f * alpha
+        if beta_is_zero:
+            return res_f.to(out_dtype)
+        self_f = self_exp.to(torch.float32)
+        if not beta_is_one:
+            self_f = self_f * beta
+        return (self_f + res_f).to(out_dtype)
+
+    if result.dtype != out_dtype:
+        result = result.to(out_dtype)
+    if not alpha_is_one:
+        result = result * alpha
+    if beta_is_zero:
+        return result
+    if not beta_is_one:
+        self_exp = self_exp * beta
+    return self_exp + result
 
 
 @register_custom_decomposition(inductor_fma, hpu_backend_decompositions_common)

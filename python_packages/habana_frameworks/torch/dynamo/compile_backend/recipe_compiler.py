@@ -468,7 +468,6 @@ class HabanaGraphModule(torch.nn.Module):
             if (
                 not skip_cluster_cache
                 and self._first_launch_cb is None
-                and self._inference
                 and not self._dynamic
                 and not self._always_recompile_static
                 and not self._has_randoms

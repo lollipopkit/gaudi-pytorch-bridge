@@ -64,7 +64,7 @@ from .recipe_compiler import HabanaGraphModule
 
 logger = get_compile_backend_logger()
 
-FRONTEND_CACHE_SCHEMA_VERSION = 3
+FRONTEND_CACHE_SCHEMA_VERSION = 4
 _MAX_GETATTR_CONST_BYTES = 4096
 _CLUSTER_FLUSH_BATCH_SIZE = 32
 _CLUSTER_FLUSH_INTERVAL_S = 5.0
@@ -119,6 +119,8 @@ def _build_safe_outer_view_ops() -> tuple[dict[Any, str], dict[str, Any]]:
         ("aten", "split_with_sizes", "default"),
         ("aten", "unbind", "int"),
         ("aten", "chunk", "default"),
+        ("aten", "as_strided", "default"),
+        ("hpu", "batch_as_strided", "default"),
     )
     target_to_name: dict[Any, str] = {}
     name_to_target: dict[str, Any] = {}
@@ -130,6 +132,10 @@ def _build_safe_outer_view_ops() -> tuple[dict[Any, str], dict[str, Any]]:
             key = f"{ns}.{op}.{ov}"
             target_to_name[fn] = key
             name_to_target[key] = fn
+        if ns == "hpu" and pkt is not None:
+            pkey = f"{ns}.{op}"
+            target_to_name[pkt] = pkey
+            name_to_target[pkey] = pkt
     return target_to_name, name_to_target
 
 
@@ -157,10 +163,25 @@ def _cache_log_enabled() -> bool:
     return str_to_bool(os.environ.get("PT_HPU_FX_CACHE_LOG", "0"))
 
 
+_FALSE_ENV_TOKENS = frozenset(("0", "false", "f", "off", "no", "n"))
+
+
+def _env_bool_default_true(env_name: str) -> bool:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return True
+    s = raw.strip().lower()
+    if not s:
+        return True
+    return s not in _FALSE_ENV_TOKENS
+
+
 def _is_frontend_cache_enabled(is_training: bool, is_backward: bool) -> bool:
-    if is_training or is_backward:
+    if not _env_bool_default_true("PT_HPU_FX_FRONTEND_CACHE"):
         return False
-    if not str_to_bool(os.environ.get("PT_HPU_FX_FRONTEND_CACHE", "1")):
+    if (is_training or is_backward) and not _env_bool_default_true(
+        "PT_HPU_FX_FRONTEND_CACHE_TRAINING"
+    ):
         return False
     if not hpu_backend_config.use_compiled_recipes:
         return False
@@ -319,7 +340,10 @@ def _encode_target(target: Any, op: str, graph_module: torch.fx.GraphModule) -> 
 
 
 def compute_fx_graph_key(
-    graph_module: torch.fx.GraphModule, example_inputs: list[Any]
+    graph_module: torch.fx.GraphModule,
+    example_inputs: list[Any],
+    is_training: bool = False,
+    is_backward: bool = False,
 ) -> str | None:
     """Return a canonical 128-bit hex digest of (graph_module, example_inputs), or None if uncacheable."""
     try:
@@ -333,7 +357,8 @@ def compute_fx_graph_key(
                 is_frozen = bool(node.meta.get("frozen_param", False)) or (
                     "_frozen_param" in str(node.target)
                 )
-                nodes_repr.append(["P", idx, is_frozen])
+                is_bwd_reusable = bool(node.meta.get("bwd_inp_is_reusables", False))
+                nodes_repr.append(["P", idx, is_frozen, is_bwd_reusable])
                 continue
             if node.op == "call_module":
                 return None
@@ -372,7 +397,10 @@ def compute_fx_graph_key(
             else:
                 return None
 
-        payload = json.dumps({"n": nodes_repr, "i": inputs_repr}, separators=(",", ":")).encode("utf-8")
+        payload = json.dumps(
+            {"n": nodes_repr, "i": inputs_repr, "t": bool(is_training), "b": bool(is_backward)},
+            separators=(",", ":"),
+        ).encode("utf-8")
         return hashlib.blake2b(payload, digest_size=16).hexdigest()
     except Exception:
         return None
@@ -484,6 +512,61 @@ def _validate_outer_ref(
     return False
 
 
+def _norm_guard_device(dev: torch.device) -> tuple[str, int | None]:
+    return (dev.type, 0 if (dev.type == "hpu" and dev.index is None) else dev.index)
+
+
+def _collect_in_indices(ref: Any, out: set[int]) -> None:
+    if not isinstance(ref, list) or not ref:
+        return
+    kind = ref[0]
+    if kind == "in" and len(ref) == 2 and isinstance(ref[1], int):
+        out.add(ref[1])
+    elif kind in ("T", "L") and len(ref) == 2 and isinstance(ref[1], list):
+        for x in ref[1]:
+            _collect_in_indices(x, out)
+
+
+def _replay_pre_cluster_ops(
+    example_inputs: list[Any],
+    pre_steps: list[tuple[Any, list[Any]]],
+) -> list[Any] | None:
+    if not pre_steps:
+        return []
+    try:
+        from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+        existing_mode = next(
+            (x.fake_mode for x in example_inputs if isinstance(x, FakeTensor)), None
+        )
+        with torch.no_grad():
+            if existing_mode is not None:
+                with existing_mode:
+                    outer_sim = [
+                        existing_mode.from_tensor(x)
+                        if (isinstance(x, torch.Tensor) and not isinstance(x, FakeTensor))
+                        else x
+                        for x in example_inputs
+                    ]
+                    op_sim: list[Any] = []
+                    for op_fn, arg_refs in pre_steps:
+                        o_args = tuple(_resolve_ref(r, outer_sim, [], op_sim) for r in arg_refs)
+                        op_sim.append(op_fn(*o_args))
+                    return op_sim
+            with FakeTensorMode(allow_non_fake_inputs=True) as fake_mode:
+                outer_sim = [
+                    fake_mode.from_tensor(x) if isinstance(x, torch.Tensor) else x
+                    for x in example_inputs
+                ]
+                op_sim = []
+                for op_fn, arg_refs in pre_steps:
+                    o_args = tuple(_resolve_ref(r, outer_sim, [], op_sim) for r in arg_refs)
+                    op_sim.append(op_fn(*o_args))
+                return op_sim
+    except Exception:
+        return None
+
+
 def _build_callable_from_manifest(
     manifest: dict[str, Any],
     expected_num_inputs: int,
@@ -503,7 +586,7 @@ def _build_callable_from_manifest(
     if len(clusters_spec) != 1:
         return None
 
-    built_clusters: list[tuple[PrebuiltHabanaGraphModule, list[Any], int]] = []
+    parsed_clusters: list[dict[str, Any]] = []
     cluster_total_outputs: list[int] = []
     for cspec in clusters_spec:
         raw_meta = cspec["outputs_metadata"]
@@ -530,42 +613,17 @@ def _build_callable_from_manifest(
         ]
         h2d_scales = [(list(idxs), str(name)) for idxs, name in cspec.get("h2d_scales_idx_names", [])]
         adj_fp8 = [(int(a), int(b)) for a, b in cspec.get("adjacent_cast_fp8_indices", [])]
-
-        in_refs = cspec["input_refs"]
-        cluster_example_inputs = None
-        if (
-            example_inputs is not None
-            and isinstance(in_refs, list)
-            and all(
-                isinstance(r, list) and len(r) == 2 and r[0] == "in" and isinstance(r[1], int) and 0 <= r[1] < len(example_inputs)
-                for r in in_refs
-            )
-        ):
-            cluster_example_inputs = tuple(example_inputs[r[1]] for r in in_refs)
-
-        recipe_id = add_prebuilt_recipe(
-            recipe_hash=int(cspec["recipe_hash"]),
-            parent_graph_name=str(cspec["name"]),
-            expected_num_inputs=int(cspec["num_inputs"]),
-            expected_storage_offsets_key=int(cspec["storage_offsets_key"]),
-            expected_perm_hash=int(cspec["perm_hash"]),
-            outputs_order=outputs_order,
-            input_view_base_sizes=input_view_base_sizes,
-            h2d_scales_idx_names=h2d_scales,
-            adjacent_cast_fp8_indices=adj_fp8,
-            example_inputs=cluster_example_inputs,
-        )
-        if recipe_id is None:
-            return None
-
-        mod = PrebuiltHabanaGraphModule(
-            recipe_id=recipe_id,
-            name=str(cspec["name"]),
-            outputs_metadata=parsed_meta,
-            in_to_out_dups=in_to_out_dups,
-        )
         total_outputs = len(parsed_meta) + len(in_to_out_dups or {})
-        built_clusters.append((mod, cspec["input_refs"], total_outputs))
+        parsed_clusters.append({
+            "cspec": cspec,
+            "parsed_meta": parsed_meta,
+            "outputs_order": outputs_order,
+            "in_to_out_dups": in_to_out_dups,
+            "input_view_base_sizes": input_view_base_sizes,
+            "h2d_scales": h2d_scales,
+            "adj_fp8": adj_fp8,
+            "total_outputs": total_outputs,
+        })
         cluster_total_outputs.append(total_outputs)
 
     raw_steps = manifest.get("steps")
@@ -575,6 +633,8 @@ def _build_callable_from_manifest(
     has_outer_ops = False
     available_clusters: set[int] = set()
     available_ops = 0
+    pre_cluster_ops: list[tuple[Any, list[Any]]] = []
+    pre_cluster_in_idxs: set[int] = set()
     for step in raw_steps:
         if not isinstance(step, list) or len(step) < 2:
             return None
@@ -583,9 +643,9 @@ def _build_callable_from_manifest(
             if len(step) != 2 or not isinstance(step[1], int):
                 return None
             cid = step[1]
-            if cid < 0 or cid >= len(built_clusters) or cid in available_clusters:
+            if cid < 0 or cid >= len(parsed_clusters) or cid in available_clusters:
                 return None
-            _, in_refs, _ = built_clusters[cid]
+            in_refs = parsed_clusters[cid]["cspec"]["input_refs"]
             if not isinstance(in_refs, list) or not all(
                 _validate_outer_ref(r, expected_num_inputs, available_clusters, cluster_total_outputs, available_ops)
                 for r in in_refs
@@ -605,16 +665,80 @@ def _build_callable_from_manifest(
             ):
                 return None
             resolved_steps.append(("op", op_fn, step[2]))
+            if not available_clusters:
+                pre_cluster_ops.append((op_fn, step[2]))
+            for arg_r in step[2]:
+                _collect_in_indices(arg_r, pre_cluster_in_idxs)
             available_ops += 1
             has_outer_ops = True
         else:
             return None
 
     output_ref = manifest.get("output_ref")
-    if len(available_clusters) != len(built_clusters) or not _validate_outer_ref(
+    if len(available_clusters) != len(parsed_clusters) or not _validate_outer_ref(
         output_ref, expected_num_inputs, available_clusters, cluster_total_outputs, available_ops
     ):
         return None
+
+    # Replay pre-cluster safe outer view ops on `example_inputs` (FakeTensor) so
+    # `add_prebuilt_recipe` always receives exact `cluster_example_inputs` and
+    # keeps C++ `m_runtime_sig` active even when view ops (e.g. `as_strided` /
+    # `batch_as_strided`) precede the cluster.
+    pre_op_sim: list[Any] | None = None
+    pre_outer_guards: list[tuple[int, bool, Any]] = []
+    if example_inputs is not None and pre_cluster_ops:
+        pre_op_sim = _replay_pre_cluster_ops(example_inputs, pre_cluster_ops)
+        if pre_op_sim is None:
+            return None
+    if example_inputs is not None and pre_cluster_in_idxs:
+        for idx in sorted(pre_cluster_in_idxs):
+            if idx < 0 or idx >= len(example_inputs):
+                return None
+            val = example_inputs[idx]
+            if isinstance(val, torch.Tensor):
+                pre_outer_guards.append((
+                    idx,
+                    True,
+                    (tuple(int(d) for d in val.shape), tuple(int(s) for s in val.stride()), val.dtype, _norm_guard_device(val.device), int(val.storage_offset())),
+                ))
+            else:
+                pre_outer_guards.append((idx, False, val))
+
+    built_clusters: list[tuple[PrebuiltHabanaGraphModule, list[Any], int]] = []
+    for pinfo in parsed_clusters:
+        cspec = pinfo["cspec"]
+        in_refs = cspec["input_refs"]
+        cluster_example_inputs = None
+        if example_inputs is not None:
+            try:
+                cluster_example_inputs = tuple(
+                    _resolve_ref(r, example_inputs, [], pre_op_sim or []) for r in in_refs
+                )
+            except Exception:
+                return None
+
+        recipe_id = add_prebuilt_recipe(
+            recipe_hash=int(cspec["recipe_hash"]),
+            parent_graph_name=str(cspec["name"]),
+            expected_num_inputs=int(cspec["num_inputs"]),
+            expected_storage_offsets_key=int(cspec["storage_offsets_key"]),
+            expected_perm_hash=int(cspec["perm_hash"]),
+            outputs_order=pinfo["outputs_order"],
+            input_view_base_sizes=pinfo["input_view_base_sizes"],
+            h2d_scales_idx_names=pinfo["h2d_scales"],
+            adjacent_cast_fp8_indices=pinfo["adj_fp8"],
+            example_inputs=cluster_example_inputs,
+        )
+        if recipe_id is None:
+            return None
+
+        mod = PrebuiltHabanaGraphModule(
+            recipe_id=recipe_id,
+            name=str(cspec["name"]),
+            outputs_metadata=pinfo["parsed_meta"],
+            in_to_out_dups=pinfo["in_to_out_dups"],
+        )
+        built_clusters.append((mod, in_refs, pinfo["total_outputs"]))
     fallback_lock = threading.Lock()
     fallback_fn_holder: list[Any] = [None]
 
@@ -753,6 +877,17 @@ def _build_callable_from_manifest(
         args.clear()
         if len(outer_inputs) != expected_num_inputs:
             return _run_fallback(outer_inputs)
+        if pre_outer_guards:
+            for g_idx, is_tensor, expected in pre_outer_guards:
+                val = outer_inputs[g_idx]
+                if is_tensor:
+                    if (
+                        not isinstance(val, torch.Tensor)
+                        or (val.shape, val.stride(), val.dtype, _norm_guard_device(val.device), val.storage_offset()) != expected
+                    ):
+                        return _run_fallback(outer_inputs)
+                elif val != expected:
+                    return _run_fallback(outer_inputs)
         cluster_outputs: list[Any] = [None] * len(built_clusters)
         op_outputs: list[Any] = []
         clusters_launched = 0
@@ -806,7 +941,7 @@ def try_lookup_fx_frontend_cache(
         return None, None
     fx_dir, env_fp = dir_and_fp
 
-    fx_key = compute_fx_graph_key(graph_module, example_inputs)
+    fx_key = compute_fx_graph_key(graph_module, example_inputs, is_training, is_backward)
     if fx_key is None:
         return None, None
 
@@ -1164,6 +1299,7 @@ def _compute_cluster_runtime_key(
         payload = json.dumps(
             {
                 "j": jit_digest,
+                "inf": bool(submod._inference),
                 "r": list(is_reusable),
                 "i": inputs_sig,
                 "o": outputs_sig,
@@ -1295,11 +1431,11 @@ def try_lookup_cluster_recipe_cache(
     """Look up a concrete static-compiled HabanaGraphModule bucket in the persistent cluster cache."""
     maybe_flush_cluster_recipe_cache()
 
-    if not submod._inference or submod._dynamic or submod._has_randoms or submod._const_input_indexes:
+    if submod._dynamic or submod._has_randoms or submod._const_input_indexes:
         return None, None
     if not outputs:
         return None, None
-    if not _is_frontend_cache_enabled(False, False):
+    if not _is_frontend_cache_enabled(not submod._inference, False):
         return None, None
 
     dir_and_fp = _get_cache_dir_and_env_fp()

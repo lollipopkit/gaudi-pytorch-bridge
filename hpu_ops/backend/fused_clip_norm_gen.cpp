@@ -45,9 +45,12 @@ SharedMetaDataVector FusedClipNormSharedMeta(
   const auto precision_type = gradients[0].scalar_type();
 
   const auto num_params = gradients.size() - 1;
+  const bool use_direct_sum_sq =
+      precision_type == c10::ScalarType::Float ||
+      precision_type == c10::ScalarType::BFloat16;
   SharedMetaTensor constant_tensor{1, precision_type};
   SharedMetaDataVector shared_meta_vec;
-  shared_meta_vec.reserve(7 + (2 * num_params));
+  shared_meta_vec.reserve(7 + ((use_direct_sum_sq ? 1 : 2) * num_params));
 
   SharedMetaVector concat_inputs;
   for (size_t i = 0; i < num_params && i < SharedLayer::MAX_TENSOR_NR; i++) {
@@ -56,9 +59,11 @@ SharedMetaDataVector FusedClipNormSharedMeta(
     sum_shared_meta.inputs_data = {{gradients[i].dim(), precision_type}};
     sum_shared_meta.outputs_data = {constant_tensor};
 
-    auto& norm_shared_meta = shared_meta_vec.emplace_back("sqrt_fwd");
-    norm_shared_meta.inputs_data = sum_shared_meta.outputs_data;
-    norm_shared_meta.outputs_data = {constant_tensor};
+    if (!use_direct_sum_sq) {
+      auto& norm_shared_meta = shared_meta_vec.emplace_back("sqrt_fwd");
+      norm_shared_meta.inputs_data = sum_shared_meta.outputs_data;
+      norm_shared_meta.outputs_data = {constant_tensor};
+    }
     concat_inputs.push_back(constant_tensor);
   }
 
@@ -66,7 +71,8 @@ SharedMetaDataVector FusedClipNormSharedMeta(
   concat_shared_meta.inputs_data = concat_inputs;
   concat_shared_meta.outputs_data = {constant_tensor};
 
-  auto& sum_shared_meta = shared_meta_vec.emplace_back("reduce_sum_square_fwd");
+  auto& sum_shared_meta = shared_meta_vec.emplace_back(
+      use_direct_sum_sq ? "reduce_sum_fwd" : "reduce_sum_square_fwd");
   sum_shared_meta.inputs_data = concat_shared_meta.outputs_data;
   sum_shared_meta.outputs_data = sum_shared_meta.inputs_data;
 
@@ -147,21 +153,37 @@ std::vector<synapse_helpers::tensor> FusedClipNormOp::compute_total_norm(
     const std::vector<TensorsPair>& grads,
     c10::ScalarType scalar_type) {
   auto num_params = grads.size() - 1;
-  int64_t scalar_shape = 1L;
-  const float eps = 1e-6F;
-  const at::IntArrayRef scalar_shape_ref = c10::makeArrayRef(&scalar_shape, 1);
-
-  // constant nodes.
-  auto eps_ch = ConstantHelper(graph, eps, scalar_type, scalar_shape_ref);
-  auto zero_ch = ConstantHelper(graph, 0, scalar_type, scalar_shape_ref);
-  auto one_ch = ConstantHelper(graph, 1.0F, scalar_type, scalar_shape_ref);
+  const bool use_direct_sum_sq =
+      scalar_type == c10::ScalarType::Float ||
+      scalar_type == c10::ScalarType::BFloat16;
 
   std::vector<std::vector<synapse_helpers::tensor>> compute_norm_result;
+  compute_norm_result.reserve(num_params);
   std::vector<synTensor> concat_inputs;
-  for (size_t i = 0; i < num_params; ++i) {
-    auto norm_result = compute_norm(graph, grads[i], scalar_type);
-    compute_norm_result.push_back(std::move(norm_result));
-    concat_inputs.emplace_back(compute_norm_result.back().back().get());
+  concat_inputs.reserve(num_params);
+  if (use_direct_sum_sq) {
+    ns_Reduction::ParamsV2 sum_sq_params{};
+    sum_sq_params.reductionDimensionMask = 0;
+    sum_sq_params.keepDim = false;
+    const auto sum_sq_guid = get_guid_with_precision(
+        "reduce_sum_square_multi_dim_fwd"sv, scalar_type);
+    for (size_t i = 0; i < num_params; ++i) {
+      auto sum_sq = BuildOp(
+          graph,
+          sum_sq_guid,
+          {grads[i].syn_t},
+          {{1, scalar_type}},
+          &sum_sq_params,
+          sizeof(sum_sq_params));
+      concat_inputs.emplace_back(sum_sq.at(0).get());
+      compute_norm_result.push_back(std::move(sum_sq));
+    }
+  } else {
+    for (size_t i = 0; i < num_params; ++i) {
+      auto norm_result = compute_norm(graph, grads[i], scalar_type);
+      compute_norm_result.push_back(std::move(norm_result));
+      concat_inputs.emplace_back(compute_norm_result.back().back().get());
+    }
   }
 
   synConcatenateParams concat_params{};
@@ -178,7 +200,9 @@ std::vector<synapse_helpers::tensor> FusedClipNormOp::compute_total_norm(
   reduce_params.reductionDimension = 0;
   auto sum_op = BuildOp(
       graph,
-      get_guid_with_precision("reduce_sum_square_fwd"sv, scalar_type),
+      get_guid_with_precision(
+          use_direct_sum_sq ? "reduce_sum_fwd"sv : "reduce_sum_square_fwd"sv,
+          scalar_type),
       {concat_op.at(0).get()},
       {{1, scalar_type}},
       &reduce_params,

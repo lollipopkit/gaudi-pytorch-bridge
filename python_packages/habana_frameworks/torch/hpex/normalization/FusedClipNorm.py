@@ -53,7 +53,8 @@ class FusedClipNorm:
                 total_norm = _hpex_C.fused_norm(norm_list, self.max_norm_t, self.norm_type)
         else:
             # append a tensor to the grad list that will serve as a total norm result placeholder
-            norm_list.append(torch.zeros(1).to(self.dtype).to(torch.device("hpu")))
+            # allocated directly on HPU (overwritten by fused_clip_norm; avoids synchronous CPU->HPU H2D copy).
+            norm_list.append(torch.empty(1, dtype=norm_list[0].dtype, device=norm_list[0].device))
             with torch.no_grad():
                 total_norm = torch.ops.hpu.fused_clip_norm(norm_list, self.max_norm_t, self.norm_type)
 

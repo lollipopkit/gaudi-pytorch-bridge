@@ -256,8 +256,8 @@ void GraphExec::OptimizeGraph(torch::jit::Stack& backend_inputs) {
       auto* input = m_graph->inputs().at(i);
       bool reusable = m_is_reusable[i];
       input_reusable_pairs.emplace(input, reusable);
-      m_is_reusable.clear();
     }
+    m_is_reusable.clear();
   }
 
   RunGraphPasses(backend_inputs);
@@ -353,8 +353,8 @@ void GraphExec::OptimizeGraph(torch::jit::Stack& backend_inputs) {
 }
 
 namespace {
-bool is_fx_frontend_cache_enabled_env() {
-  const char* v = std::getenv("PT_HPU_FX_FRONTEND_CACHE");
+bool parse_bool_env_default_true(const char* env_name) {
+  const char* v = std::getenv(env_name);
   if (v == nullptr) {
     return true;
   }
@@ -382,6 +382,14 @@ bool is_fx_frontend_cache_enabled_env() {
   return !(
       lower == "0" || lower == "false" || lower == "f" || lower == "off" ||
       lower == "no" || lower == "n");
+}
+
+bool is_fx_frontend_cache_enabled_env(bool inference) {
+  if (!parse_bool_env_default_true("PT_HPU_FX_FRONTEND_CACHE")) {
+    return false;
+  }
+  return inference ||
+      parse_bool_env_default_true("PT_HPU_FX_FRONTEND_CACHE_TRAINING");
 }
 } // namespace
 
@@ -411,8 +419,8 @@ GraphExec::GraphExec(
       m_const_indexes(const_indexes),
       m_has_dynamic_marked_tensors(has_dynamic_marked_tensors),
       m_last_launch_info(
-          (inference && !dynamic && !has_randoms && has_preallocated_outputs &&
-           const_indexes.empty() && is_fx_frontend_cache_enabled_env())
+          (!dynamic && !has_randoms && has_preallocated_outputs &&
+           const_indexes.empty() && is_fx_frontend_cache_enabled_env(inference))
               ? std::make_shared<
                     habana::HabanaLaunchOpPT::CompiledRecipeLaunchInfo>()
               : nullptr),

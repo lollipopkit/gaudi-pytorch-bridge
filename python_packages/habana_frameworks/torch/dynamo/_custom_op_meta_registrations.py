@@ -1611,7 +1611,10 @@ def meta_rms_norm_fast(data_in, gamma, epsilon):
 
 @register_meta([torch.ops.hpu.rms_norm_backward.default, torch.ops.hpu.rms_norm_fast_backward.default])
 def meta_rms_norm_backward(grad_in, data_in, gamma, inverse_rms, use_stages, bwd_mode):
-    return data_in.new_empty(data_in.shape), gamma.new_empty(gamma.shape)
+    out_dtype = (
+        data_in.dtype if (grad_in.dtype == data_in.dtype and gamma.dtype == data_in.dtype) else torch.float32
+    )
+    return data_in.new_empty(data_in.shape, dtype=out_dtype), gamma.new_empty(gamma.shape, dtype=out_dtype)
 
 
 @register_meta([torch.ops.hpu.ctc_loss_custom.default])
